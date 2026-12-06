@@ -1546,6 +1546,146 @@ fn antigravity_launcher_identity_and_provider_diagnostics_are_correct() {
     );
 }
 
+#[test]
+fn all_providers_resume_in_the_selected_workspace_and_fail_closed_when_missing() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let original = root.join("original");
+    let selected = root.join("Sicilia café #1 % [draft]");
+    let bin = root.join("bin");
+    for path in [&original, &selected, &bin] {
+        fs::create_dir(path).unwrap();
+    }
+    let source = root.join("native.rs");
+    fs::write(&source, r#"
+fn main() {
+    println!("NATIVE_CWD={}", std::env::current_dir().unwrap().display());
+    println!("ENV_PWD={}", std::env::var("PWD").unwrap_or_default());
+    for arg in std::env::args().skip(1) { println!("ARG={arg}"); }
+    #[cfg(target_os = "linux")] {
+        unsafe extern "C" { fn getppid() -> i32; }
+        let parent = unsafe { getppid() };
+        println!("HUB_CWD={}", std::fs::read_link(format!("/proc/{parent}/cwd")).unwrap().display());
+    }
+}
+"#).unwrap();
+    let fixture = root.join(if cfg!(windows) {
+        "native.exe"
+    } else {
+        "native"
+    });
+    let compiled = Command::new("rustc")
+        .arg(source)
+        .arg("-o")
+        .arg(&fixture)
+        .output()
+        .unwrap();
+    assert!(
+        compiled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    for native in ["codex", "claude", "opencode", "agy"] {
+        let name = if cfg!(windows) {
+            format!("{native}.exe")
+        } else {
+            native.to_string()
+        };
+        fs::copy(&fixture, bin.join(name)).unwrap();
+    }
+    let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    )))
+    .unwrap();
+    let expected = selected.canonicalize().unwrap();
+    for provider in ["codex", "claude", "opencode", "antigravity"] {
+        for project in [
+            selected.clone(),
+            std::path::PathBuf::from("../Sicilia café #1 % [draft]"),
+        ] {
+            let output = cli_command(
+                root,
+                &[
+                    provider,
+                    "--resume",
+                    "fixture-session",
+                    "--project-path",
+                    project.to_str().unwrap(),
+                ],
+            )
+            .current_dir(&original)
+            .env("PATH", &path)
+            .output()
+            .unwrap();
+            assert!(
+                output.status.success(),
+                "{provider}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            let native_cwd = stdout
+                .lines()
+                .find_map(|line| line.strip_prefix("NATIVE_CWD="))
+                .unwrap();
+            assert_eq!(Path::new(native_cwd).canonicalize().unwrap(), expected);
+            assert!(
+                stdout.contains(&format!("ENV_PWD={native_cwd}\n")),
+                "{stdout}"
+            );
+            #[cfg(target_os = "linux")]
+            assert!(
+                stdout.contains(&format!("HUB_CWD={}\n", expected.display())),
+                "{stdout}"
+            );
+            if provider == "codex" {
+                assert!(
+                    stdout.contains(&format!("ARG=--cd\nARG={native_cwd}\n")),
+                    "{stdout}"
+                );
+            }
+            assert!(!stdout.contains('\x1b'));
+            assert!(
+                !output.stderr.contains(&0x1b),
+                "redirected streams must not receive terminal control bytes"
+            );
+        }
+        let missing = root.join("missing-workspace");
+        let output = cli_command(
+            root,
+            &[
+                provider,
+                "--resume",
+                "fixture-session",
+                "--project-path",
+                missing.to_str().unwrap(),
+            ],
+        )
+        .current_dir(&original)
+        .env("PATH", &path)
+        .output()
+        .unwrap();
+        assert!(!output.status.success());
+        assert!(
+            output.stdout.is_empty(),
+            "native CLI must not start in the original folder"
+        );
+        assert!(String::from_utf8_lossy(&output.stderr).contains("Cannot open workspace"));
+        // Previously installed shell functions cd first and pass only the ID.
+        let legacy = cli_command(root, &[provider, "--resume", "fixture-session"])
+            .current_dir(&selected)
+            .env("PATH", &path)
+            .output()
+            .unwrap();
+        assert!(legacy.status.success());
+        let legacy_stdout = String::from_utf8(legacy.stdout).unwrap();
+        let legacy_cwd = legacy_stdout
+            .lines()
+            .find_map(|line| line.strip_prefix("NATIVE_CWD="))
+            .unwrap();
+        assert_eq!(Path::new(legacy_cwd).canonicalize().unwrap(), expected);
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn antigravity_browse_resumes_with_the_documented_arguments_and_workspace() {

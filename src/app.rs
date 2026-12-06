@@ -228,7 +228,12 @@ fn dispatch(provider: ProviderKind, args: &[String]) -> Result<()> {
                 return Err(anyhow!("--resume requires a session id"));
             }
             let session_id = &args[1];
-            resume_provider(provider, session_id, None)
+            let project = match &args[2..] {
+                [] => None, // Compatibility with already-installed shell functions.
+                [flag, path] if flag == "--project-path" => Some(path.as_str()),
+                _ => return Err(anyhow!("use --resume <id> [--project-path <path>]")),
+            };
+            resume_provider(provider, session_id, project)
         }
         _ => browse_command(provider, &args.join(" ")),
     }
@@ -1313,14 +1318,24 @@ fn resume_provider(
     session_id: &str,
     project_path: Option<&str>,
 ) -> Result<()> {
+    if provider == ProviderKind::Antigravity {
+        anyhow::ensure!(
+            crate::antigravity::valid_id(session_id),
+            "invalid Antigravity conversation ID"
+        );
+    }
     let provider_binary = which::which(provider.binary_name())
         .with_context(|| format!("{} was not found in PATH.", provider.binary_name()))?;
+    let workspace = crate::terminal::Workspace::enter(project_path)?;
+    let mut command = Command::new(&provider_binary);
+    command
+        .current_dir(workspace.path())
+        .env("PWD", workspace.path());
     match provider {
         ProviderKind::Codex => {
-            let mut command = Command::new(&provider_binary);
             command.arg("resume");
-            if let Some(project_path) = project_path.filter(|value| !value.trim().is_empty()) {
-                command.arg("--cd").arg(project_path);
+            if project_path.is_some_and(|p| !p.trim().is_empty()) {
+                command.arg("--cd").arg(workspace.path());
             }
             command.arg(session_id);
             let status = command.status().context("run codex")?;
@@ -1329,37 +1344,21 @@ fn resume_provider(
             }
         }
         ProviderKind::Claude => {
-            let mut command = Command::new(&provider_binary);
             command.arg("--resume").arg(session_id);
-            if let Some(project_path) = project_path.filter(|value| !value.trim().is_empty()) {
-                command.current_dir(project_path);
-            }
             let status = command.status().context("run claude")?;
             if !status.success() {
                 return Err(anyhow!("claude resume failed"));
             }
         }
         ProviderKind::Opencode => {
-            let mut command = Command::new(&provider_binary);
             command.arg("--session").arg(session_id);
-            if let Some(project_path) = project_path.filter(|value| !value.trim().is_empty()) {
-                command.current_dir(project_path);
-            }
             let status = command.status().context("run opencode")?;
             if !status.success() {
                 return Err(anyhow!("opencode resume failed"));
             }
         }
         ProviderKind::Antigravity => {
-            anyhow::ensure!(
-                crate::antigravity::valid_id(session_id),
-                "invalid Antigravity conversation ID"
-            );
-            let mut command = Command::new(&provider_binary);
             command.arg("--conversation").arg(session_id);
-            if let Some(project_path) = project_path.filter(|value| !value.trim().is_empty()) {
-                command.current_dir(project_path);
-            }
             eprintln!(
                 "Antigravity: Ctrl+C interrupts a turn; Ctrl+D with an empty prompt exits the CLI."
             );

@@ -94,11 +94,11 @@ fn posix_function(name: &str, passthrough: &[&str]) -> String {
   local _ash_project="${{_ash_result%%	*}}"
   local _ash_session="${{_ash_result#*	}}"
 
-  if [ -n "$_ash_project" ] && [ -d "$_ash_project" ]; then
-    cd "$_ash_project" || return $?
+  if [ -n "$_ash_project" ]; then
+    cd -- "$_ash_project" || return $?
   fi
 
-  command {name} --resume "$_ash_session"
+  command {name} --resume "$_ash_session" --project-path "$PWD"
 }}"#
     )
 }
@@ -121,11 +121,11 @@ fn fish_function(name: &str) -> String {
     end
 
     set ash_parts (string split \t -- "$ash_result")
-    if test -n "$ash_parts[1]" -a -d "$ash_parts[1]"
-        cd "$ash_parts[1]"
+    if test -n "$ash_parts[1]"
+        cd -- "$ash_parts[1]"; or return $status
     end
 
-    command {name} --resume "$ash_parts[2]"
+    command {name} --resume "$ash_parts[2]" --project-path "$PWD"
 end"#
     )
 }
@@ -147,11 +147,11 @@ fn powershell_function(name: &str, provider: &str, exe: &str) -> String {
     $result = & '{exe}' --provider {provider} __select @args
     if (-not $result) {{ return }}
     $parts = $result -split "`t", 2
-    if ($parts.Length -ge 1 -and -not [string]::IsNullOrWhiteSpace($parts[0]) -and (Test-Path $parts[0])) {{
-        Set-Location $parts[0]
+    if ($parts.Length -ge 1 -and -not [string]::IsNullOrWhiteSpace($parts[0])) {{
+        Set-Location -LiteralPath $parts[0] -ErrorAction Stop
     }}
     if ($parts.Length -ge 2 -and -not [string]::IsNullOrWhiteSpace($parts[1])) {{
-        & '{exe}' --provider {provider} --resume $parts[1]
+        & '{exe}' --provider {provider} --resume $parts[1] --project-path $PWD.ProviderPath
     }}
 }}"#
     )
@@ -189,14 +189,19 @@ if /I \"%ASH_COMMAND%\"==\"uninstall-shell\" goto passthrough\r\n\
 if \"%ASH_COMMAND:~0,2%\"==\"__\" goto passthrough\r\n\
 \r\n\
 :select\r\n\
+set \"ASH_PROJECT=\"\r\n\
+set \"ASH_SESSION=\"\r\n\
 for /f \"usebackq tokens=1,* delims=\t\" %%A in (`\"%ASH_EXE%\" --provider {provider} __select %*`) do (\r\n\
   set \"ASH_PROJECT=%%A\"\r\n\
   set \"ASH_SESSION=%%B\"\r\n\
 )\r\n\
 \r\n\
 if not defined ASH_SESSION exit /b 0\r\n\
-if defined ASH_PROJECT if exist \"%ASH_PROJECT%\" cd /d \"%ASH_PROJECT%\"\r\n\
-\"%ASH_EXE%\" --provider {provider} --resume \"%ASH_SESSION%\"\r\n\
+if defined ASH_PROJECT (\r\n\
+  cd /d \"%ASH_PROJECT%\"\r\n\
+  if errorlevel 1 exit /b 1\r\n\
+)\r\n\
+\"%ASH_EXE%\" --provider {provider} --resume \"%ASH_SESSION%\" --project-path \"%CD%\"\r\n\
 exit /b %ERRORLEVEL%\r\n\
 \r\n\
 :passthrough\r\n\
@@ -331,6 +336,12 @@ mod tests {
         assert!(block.contains("--provider claude __select"));
         assert!(block.contains("--provider claude --resume"));
         assert!(block.contains("goto passthrough"));
+        assert!(block.contains("--project-path \"%CD%\""));
+        assert!(block.contains("if errorlevel 1 exit /b 1"));
+        let powershell = powershell_profile_block(Path::new("hub.exe"));
+        assert!(powershell.contains("Set-Location -LiteralPath $parts[0] -ErrorAction Stop"));
+        assert!(powershell.contains("--project-path $PWD.ProviderPath"));
+        assert!(fish_function("csx").contains("cd -- \"$ash_parts[1]\"; or return $status"));
         for command in [
             "version",
             "--version",
@@ -345,6 +356,97 @@ mod tests {
                 powershell_profile_block(Path::new("hub.exe")).contains(&format!("'{command}'"))
             );
             assert!(fish_function("csx").contains(command));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bash_and_zsh_switch_parent_shell_and_pass_explicit_workspace_or_abort() {
+        use std::{os::unix::fs::PermissionsExt, process::Command};
+        let temp = tempfile::tempdir().unwrap();
+        let original = temp.path().join("original");
+        let selected = temp.path().join("Sicilia café #1 [draft]");
+        let bin = temp.path().join("bin");
+        for dir in [&original, &selected, &bin] {
+            fs::create_dir(dir).unwrap();
+        }
+        let path = std::env::join_paths(std::iter::once(bin.clone()).chain(std::env::split_paths(
+            &std::env::var_os("PATH").unwrap_or_default(),
+        )))
+        .unwrap();
+        for name in ["csx", "clx", "opx", "agx"] {
+            let stub = bin.join(name);
+            fs::write(&stub, "#!/bin/sh\nif [ \"$1\" = __select ]; then printf '%s\\tfixture-session\\n' \"$SELECTED_WORKSPACE\"; else printf 'NATIVE_CWD=%s\\n' \"$PWD\"; printf 'ARG=%s\\n' \"$@\"; fi\n").unwrap();
+            fs::set_permissions(stub, fs::Permissions::from_mode(0o755)).unwrap();
+            let script = format!(
+                "{}\n{name}\nresult=$?\nprintf 'SHELL_CWD=%s\\n' \"$PWD\"\nexit $result\n",
+                posix_function(name, &["browse"])
+            );
+            for shell in ["bash", "zsh"] {
+                if which::which(shell).is_err() {
+                    continue;
+                }
+                if shell == "zsh"
+                    && !Command::new(shell)
+                        .args(["-f", "-c", "test -n \"${ZSH_VERSION-}\""])
+                        .output()
+                        .is_ok_and(|o| o.status.success())
+                {
+                    // Some workstations have a compatibility shim called zsh,
+                    // not the real shell. macOS CI exercises genuine zsh.
+                    continue;
+                }
+                for missing in [false, true] {
+                    let project = if missing {
+                        temp.path().join("missing")
+                    } else {
+                        selected.clone()
+                    };
+                    let flag = if shell == "bash" { "--norc" } else { "-f" };
+                    let output = Command::new(shell)
+                        .args([flag, "-c", &script])
+                        .current_dir(&original)
+                        .env("PATH", &path)
+                        .env("SELECTED_WORKSPACE", &project)
+                        .output()
+                        .unwrap();
+                    let text = String::from_utf8(output.stdout).unwrap();
+                    assert_eq!(
+                        output.status.success(),
+                        !missing,
+                        "{shell} {name}: {}",
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                    let recorded_path = |prefix: &str| {
+                        PathBuf::from(
+                            text.lines()
+                                .find_map(|line| line.strip_prefix(prefix))
+                                .unwrap(),
+                        )
+                        .canonicalize()
+                        .unwrap()
+                    };
+                    if missing {
+                        assert!(!text.contains("NATIVE_CWD="), "{text}");
+                        assert_eq!(
+                            recorded_path("SHELL_CWD="),
+                            original.canonicalize().unwrap()
+                        );
+                    } else {
+                        let expected = selected.canonicalize().unwrap();
+                        assert_eq!(recorded_path("NATIVE_CWD="), expected);
+                        assert_eq!(recorded_path("SHELL_CWD="), expected);
+                        let argument = text
+                            .split_once("ARG=--project-path\nARG=")
+                            .unwrap()
+                            .1
+                            .lines()
+                            .next()
+                            .unwrap();
+                        assert_eq!(Path::new(argument).canonicalize().unwrap(), expected);
+                    }
+                }
+            }
         }
     }
 

@@ -119,7 +119,23 @@ agx            # Google Antigravity CLI (agy)
 Workspaces and conversations appear in order of recent activity. The date column
 shows the last update, so a resumed conversation moves back toward the top.
 With shell integration, opening a session also changes your shell to its project
-directory when that directory exists.
+directory; a missing directory prevents launch.
+
+From **v0.6.3**, the hub and native CLI use the selected workspace and report it
+to supported local terminals so directory-based headers (including Konsole) refresh
+before the chat opens. Spaces, Unicode, and URL-special characters are handled
+without replacing your custom tab-title format. Windows Terminal also receives
+its native directory notification. Missing workspaces stop the launch instead
+of silently using the original folder.
+SSH sessions retain their shell's remote-directory reporting rather than sending
+a potentially misleading local-folder hint.
+
+Shell functions keep your shell in the selected workspace after the chat exits.
+A direct binary launch such as `sessionhub codex` cannot change its parent
+shell, so its directory notification is restored to the original folder on exit.
+Already-installed provider functions remain compatible; run
+`sessionhub install-shell` and reload your shell to get the newer explicit-path
+and missing-directory guards.
 
 ### Search
 

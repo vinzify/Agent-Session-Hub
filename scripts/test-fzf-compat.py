@@ -8,12 +8,14 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
+from urllib.parse import unquote, urlsplit
 
 import pexpect
 import pyte
@@ -144,6 +146,37 @@ def antigravity_close_checks(binary, env, root, antigravity):
         process.stderr.close()
 
 
+def workspace_notification_checks(binary, env, root):
+    original = root / "terminal-original"
+    selected = root / "Selected café #1 % [draft]"
+    native_bin = root / "workspace-native-bin"
+    for path in (original, selected, native_bin):
+        path.mkdir()
+    for native in ("codex", "claude", "opencode", "agy"):
+        stub = native_bin / native
+        stub.write_text("#!/bin/sh\nprintf 'WORKSPACE_CANARY:%s\\n' \"$PWD\"\nexit \"$WORKSPACE_EXIT_CODE\"\n")
+        stub.chmod(0o755)
+    for provider in ("codex", "claude", "opencode", "antigravity"):
+        for exit_code in (0, 7):
+            test_env = dict(env, TERM="xterm-256color", WORKSPACE_EXIT_CODE=str(exit_code),
+                            PATH=str(native_bin) + os.pathsep + env["PATH"])
+            child = pexpect.spawn(str(binary), [provider, "--resume", "fixture-session", "--project-path", str(selected)],
+                                  cwd=str(original), env=test_env, encoding="utf-8", timeout=10)
+            try:
+                child.expect(pexpect.EOF)
+                transcript = child.before
+                child.close()
+                assert child.exitstatus == (0 if exit_code == 0 else 1), transcript
+                assert f"WORKSPACE_CANARY:{selected}" in transcript, transcript
+                reports = re.findall(r"\x1b\]7;([^\x1b\x07]+)\x1b\\", transcript)
+                directories = [Path(unquote(urlsplit(uri).path)) for uri in reports]
+                assert directories == [selected.resolve(), original.resolve()], repr(transcript)
+                assert "\x1b]0;" not in transcript and "\x1b]2;" not in transcript
+            finally:
+                child.close(force=True)
+    print("PASS: all providers report encoded workspace before launch, restore it after success/failure, and preserve title formats")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", type=Path, required=True)
@@ -176,9 +209,12 @@ def main():
             os.utime(path, (updated, updated))
 
         now = time.time()
-        session("root-session", "/demo/alpha", "ROOT_ONE_CANARY review account settings", now)
-        session("audit-agent", "/demo/alpha", "Audit the account settings implementation", now, "root-session")
-        session("second-session", "/demo/beta", "SECOND_PROJECT_CANARY prepare release notes", now - 60)
+        alpha, beta = root / "alpha", root / "beta"
+        alpha.mkdir()
+        beta.mkdir()
+        session("root-session", str(alpha), "ROOT_ONE_CANARY review account settings", now)
+        session("audit-agent", str(alpha), "Audit the account settings implementation", now, "root-session")
+        session("second-session", str(beta), "SECOND_PROJECT_CANARY prepare release notes", now - 60)
         scan = "/tmp/codex-security-scans-fixture/repo/run/output"
         session("scan-session", scan, "SCAN_ROOT_CANARY inspect generated reports", now - 120)
         session("scan-agent", scan, "Inspect the generated scan findings", now - 120, "scan-session")
@@ -213,7 +249,7 @@ def main():
         try:
             picker.wait_for(lambda text: "SECOND_PROJECT_CANARY" in text, "Prefilled query did not load sessions")
             assert "ROOT_ONE_CANARY" not in "\n".join(picker.screen.display)
-            picker.finish("\r", expected_selection="/demo/beta\tsecond-session")
+            picker.finish("\r", expected_selection=str(beta) + "\tsecond-session")
         finally:
             picker.close()
         print("PASS: prefilled-query startup and workspace selection")
@@ -328,7 +364,7 @@ def main():
             stub.chmod(0o755)
 
         for choice, provider, canary, resume_args in (
-            ("1", "codex", "ROOT_ONE_CANARY", ("resume", "--cd", "/demo/alpha", "root-session")),
+            ("1", "codex", "ROOT_ONE_CANARY", ("resume", "--cd", str(alpha), "root-session")),
             ("2", "claude", "CLAUDE_ROOT_CANARY", ("--resume", "claude-root")),
             ("3", "opencode", "OPENCODE_ROOT_CANARY", ("--session", "op-chat")),
             ("4", "antigravity", "ANTIGRAVITY_CANARY", ("--conversation", "ag-chat")),
@@ -344,8 +380,8 @@ def main():
                 picker.finish("\r", expected_selection=f"PROVIDER_STUB_CANARY:{provider}")
                 for argument in resume_args:
                     assert f"ARG:{argument}" in picker.transcript, picker.transcript[-2000:]
-                if provider != "codex":
-                    assert f"CWD:{project}" in picker.transcript, picker.transcript[-2000:]
+                expected_cwd = alpha if provider == "codex" else project
+                assert f"CWD:{expected_cwd}" in picker.transcript, picker.transcript[-2000:]
             finally:
                 picker.close()
         print("PASS: all four menu choices, invalid choice, real picker selection, and correct resume commands")
@@ -394,6 +430,8 @@ def main():
         finally:
             picker.close()
         print("PASS: missing native CLI produces a clear error after menu selection")
+
+        workspace_notification_checks(binary, env, root)
 
         if sys.platform == "linux":
             antigravity_close_checks(binary, env, root, antigravity)

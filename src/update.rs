@@ -475,7 +475,10 @@ fn cache_path() -> PathBuf {
 }
 
 fn save_cache(cache: &CachedCheck) -> Result<()> {
-    let path = cache_path();
+    save_cache_at(&cache_path(), cache)
+}
+
+fn save_cache_at(path: &Path, cache: &CachedCheck) -> Result<()> {
     let mut directory = fs::DirBuilder::new();
     directory.recursive(true);
     #[cfg(unix)]
@@ -484,7 +487,7 @@ fn save_cache(cache: &CachedCheck) -> Result<()> {
         directory.mode(0o700);
     }
     directory.create(path.parent().context("cache has no directory")?)?;
-    crate::atomic::write(&path, &serde_json::to_vec(cache)?)
+    crate::atomic::write(path, &serde_json::to_vec(cache)?)
 }
 fn newer(tag: &str) -> bool {
     release_version(tag)
@@ -517,7 +520,13 @@ impl Notice {
         {
             return notice;
         }
-        let cached = fs::read(cache_path())
+        // A selected workspace can change the process cwd while this worker
+        // runs. Pin relative cache overrides before spawning it so completion
+        // cannot create/update a cache inside the resumed project instead.
+        let Ok(cache_file) = std::path::absolute(cache_path()) else {
+            return notice;
+        };
+        let cached = fs::read(&cache_file)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<CachedCheck>(&bytes).ok());
         notice.shown = notification(cached.as_ref().and_then(|cache| cache.tag.as_deref()));
@@ -535,7 +544,7 @@ impl Notice {
             tag: cached.and_then(|cache| cache.tag),
         };
         // Reserve the daily attempt before networking; failures keep the previous known release.
-        if save_cache(&pending).is_err() {
+        if save_cache_at(&cache_file, &pending).is_err() {
             return notice;
         }
         notice.worker = Some(std::thread::spawn(move || {
@@ -544,7 +553,7 @@ impl Notice {
                 checked_at: now(),
                 tag: Some(release.tag_name),
             };
-            let _ = save_cache(&cache);
+            let _ = save_cache_at(&cache_file, &cache);
             notification(cache.tag.as_deref())
         }));
         notice

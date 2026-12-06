@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.6.3
+
+- Refresh terminal directory metadata when opening a selected workspace so Konsole directory-based headers follow the resumed project, without overriding custom tab-title formats
+- Change the hub process, native CLI cwd, and child `PWD` together for all providers; restore the original directory report after direct binary launches, including normal native failures
+- Encode OSC 7 file URLs safely, support Windows Terminal directory notifications, and keep control bytes out of redirected output and query/selection stdout
+- Pass selected workspaces explicitly through new Bash/zsh, fish, PowerShell, and cmd wrappers; use literal PowerShell paths and refuse missing folders instead of launching in the wrong project
+- Pin background update-cache paths before workspace changes so relative overrides cannot create cache files in a resumed project
+- Add all-provider workspace/legacy-wrapper tests, encoded-path terminal checks, and an isolated live Konsole regression that reproduces the old release and verifies the new header behavior
+
 ## 0.6.2
 
 - Keep `agx` usable after incomplete native workspace metadata (including an empty field after shutdown): skip only the unresolvable entry without rewriting its history, while retaining hidden-child deletion protection

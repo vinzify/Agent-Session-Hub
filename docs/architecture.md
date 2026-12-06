@@ -16,7 +16,43 @@ Agent Session Hub is a native Rust CLI with provider launchers `csx`, `clx`, `op
 - `src/cache.rs`: disposable, incremental Codex and Claude metadata cache
 - `src/browser.rs`: `fzf` integration, row format, preview rendering
 - `src/shell.rs`: shell profile integration for bash, zsh, fish, PowerShell, and Windows `cmd`
+- `src/terminal.rs`: selected-workspace scope and safe terminal directory notifications
 - `install.sh` / `install.ps1`: local build or release-binary installation
+
+## Workspace handoff
+
+Provider shell functions return a selected path/ID pair from `__select`, cd in
+the parent shell, and pass an explicit `--project-path` to `--resume`. Older
+functions passing only the ID remain compatible with their inherited cwd. New
+wrappers abort on failed cd; PowerShell uses literal paths to avoid wildcard
+interpretation. Ordinary direct launches get their workspace from the selected
+session record.
+
+Before native launch, `terminal::Workspace` changes the hub cwd, reports the
+actual absolute directory, and supplies that cwd and `PWD` to the native child.
+This covers terminals that inspect the foreground group leader as well as
+Konsole's preference for the last reported working URL. OSC 7 URLs encode path
+bytes; Windows Terminal also receives quoted OSC 9;9 native paths without control
+characters. Only terminal stderr receives these best-effort reports. No OSC 0/2
+title replacement is used; user title formats and stdout helper protocols stay
+intact. SSH sessions do not emit local-folder hints for remote-server paths.
+The scope restores cwd and directory metadata when the native wait
+returns (including errors). In shell-function mode the original hub cwd is
+already the selected workspace; direct binaries restore the parent shell's
+unchanged original directory. A missing workspace prevents native launch.
+The background update worker pins an absolute cache destination before launch,
+so relative cache overrides cannot drift into the selected project after cd.
+
+The live desktop regression uses temporary Konsole configuration, fictional
+histories, and stub native CLIs; it never touches existing terminals or chats:
+
+```sh
+cargo build --locked
+python3 scripts/test-konsole-workspace.py --binary target/debug/agent-session-hub
+python3 scripts/test-konsole-workspace.py --binary target/debug/agent-session-hub --route shell
+# Optional baseline reproduction with an older installed build:
+python3 scripts/test-konsole-workspace.py --binary /path/to/old/sessionhub --expect-stale
+```
 
 ## Session loading
 

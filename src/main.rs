@@ -13,6 +13,7 @@ mod provider;
 mod provider_process;
 mod session;
 mod shell;
+mod terminal;
 mod update;
 
 use anyhow::Result;
