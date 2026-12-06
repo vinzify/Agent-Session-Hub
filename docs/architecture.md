@@ -6,7 +6,8 @@ Agent Session Hub is a native Rust CLI with provider launchers `csx`, `clx`, `op
 - `src/provider.rs`: provider metadata and launcher identity
 - `src/session.rs`: Codex and Claude JSONL parsing plus OpenCode SQLite parsing, git context, query filtering
 - `src/antigravity.rs`: read-only Antigravity browsing, per-conversation storage accounting, and scoped offline deletion/restoration
-- `src/local_store.rs`: idle-writer checks, bounded history paths, compressed recovery archives, quarantine/rollback, and Claude deletion
+- `src/local_store.rs`: bounded history paths, compressed recovery archives, quarantine/rollback, and Claude deletion
+- `src/provider_process.rs`: writer diagnostics, Unix native-launch interrupt handling, and verified Linux close-before-delete plans
 - `src/cleanup.rs`: retention groups, Codex scan recognition, opt-in old-chat cleanup, and descendant protection
 - `src/config.rs`: alias persistence and legacy index migration
 - `src/atomic.rs`: same-directory staged writes with flush and replacement
@@ -33,8 +34,12 @@ OpenCode continues to load directly from SQLite.
 Antigravity CLI reads `conversation_summaries.db` with SQLite's read-only flag
 and a bounded busy timeout, including committed WAL updates from a running CLI.
 It uses only summary fields, not opaque protobuf step payloads or subprocess
-calls. Missing per-conversation databases and non-file workspaces are excluded;
-invalid IDs cannot become filesystem paths or CLI options. File URIs are decoded
+calls. Missing per-conversation databases, non-file workspaces, and individual
+rows with missing/malformed workspace metadata are excluded without rewriting
+the native index or guessing a cwd. One incomplete row cannot break all browsing;
+damaged databases and unsupported schemas still fail. Hidden skipped descendants
+remain covered by the direct SQL child checks during deletion.
+Invalid IDs cannot become filesystem paths or CLI options. File URIs are decoded
 with native platform path handling. Last activity accepts both Go/SQLite and
 RFC3339 timestamps, falling back to the database modification time when absent.
 The index has no reliable creation timestamp, so previews omit the Started field.
@@ -110,6 +115,28 @@ The new adapters require idle native producers, inspected using `ps` on Unix or
 CIM on Windows without printing potentially sensitive command lines. This is a
 conservative process check, not a cross-application lock: users must close the
 provider and background workers before deletion or restoration.
+`delete --wait-for-exit` provides a read-only, bounded 60-second polling flow on
+all platforms. Interactive deletion offers the same workflow when verified
+termination is unavailable. After normal provider exit it reloads the selection
+and refuses new/missing descendants; a timeout or failed probe prevents mutation.
+Windows console resumes register a process-local Ctrl+C/Ctrl+Break handler while
+waiting for the native child; console close/logoff/shutdown retain OS behavior.
+Unix checks are limited to the current user and ignore zombies. Language-server
+names require an Antigravity marker rather than matching other editors' servers.
+Diagnostics show only sanitized names and PIDs, not command lines.
+
+Direct/picker Antigravity deletion on Linux can separately request shutdown;
+`--yes` alone, dry runs, cleanup, and restoration never do so. A close plan opens
+pidfds, checks current-user ownership and the installed executable's device/inode,
+and verifies that open conversation files belong only to the selection. It
+rejects unrelated/shared/unknown writers before signalling any process. After
+consent it revalidates, sends SIGTERM through the PID-reuse-safe handles, and waits
+up to five seconds without SIGKILL escalation. It repeats the idle guard and
+reloads the post-exit snapshot, refusing a changed descendant selection. Unsupported
+kernels/platforms or insufficient process visibility require manual exit. Native
+Antigravity keybindings are not remapped: Ctrl+C cancels, Ctrl+D exits with an
+empty prompt. A temporary Unix SIGINT handler keeps the hub waiting while the
+native CLI handles an interrupt; normal native termination is not a resume error.
 
 Selected regular files must stay inside the canonical provider root, with no
 symlinks in child paths. Their lengths, mtimes and SHA-256 hashes are checked
@@ -125,7 +152,9 @@ Claude follows the transcript plus owned session-subtree layout and includes
 sidecars when deleting selected agents. Antigravity treats conversation step
 databases as opaque files. It validates known index tables, acquires an immediate
 SQLite transaction, rechecks the selection and child dependencies, and changes
-only matching summary/FTS rows and entries in the two known conversation caches.
+only matching summary/FTS/optional parent-index rows and entries in the two known
+conversation caches. The parent index requires its known two-column layout;
+hidden child links block deletion while independent depth-zero forks survive.
 Cache replacements compare the original bytes and refuse concurrent changes.
 Unknown schemas, busy databases, malformed caches, selected cloud records, or
 detected writers fail closed. No undocumented Antigravity RPC is used.

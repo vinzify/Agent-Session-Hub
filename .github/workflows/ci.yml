@@ -29,6 +29,7 @@ jobs:
         os:
           - ubuntu-latest
           - macos-15-intel
+          - macos-15
           - windows-latest
     steps:
       - uses: actions/checkout@v5
@@ -37,7 +38,11 @@ jobs:
         with:
           cache-on-failure: true
       - name: Run tests
-        run: cargo test --locked
+        # Executable-staging integration fixtures must not inherit another
+        # parallel fixture's writable handles across fork/exec (ETXTBSY).
+        run: |
+          cargo test --locked --bin agent-session-hub
+          cargo test --locked --test cli -- --test-threads=1
       - name: Check PowerShell script syntax
         if: runner.os == 'Windows'
         shell: pwsh

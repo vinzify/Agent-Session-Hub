@@ -45,6 +45,11 @@ pub fn valid_id(id: &str) -> bool {
 }
 
 fn local_workspace(raw: &str) -> Result<Option<String>> {
+    // New/incomplete native summaries can have no workspace yet, including
+    // after an interrupted shutdown. This is not permission to guess a cwd.
+    if raw.trim().is_empty() || raw.trim() == "null" {
+        return Ok(None);
+    }
     let uris: Vec<String> = serde_json::from_str(raw).context("invalid workspace_uris JSON")?;
     Ok(uris.iter().find_map(|uri| {
         let url = reqwest::Url::parse(uri).ok()?;
@@ -105,7 +110,12 @@ pub fn load(root: &Path) -> Result<Vec<Conversation>> {
             row.get::<_, String>(1)?,
             row.get::<_, String>(2)?,
             row.get::<_, String>(3)?,
-            row.get::<_, String>(4)?,
+            match row.get_ref(4)? {
+                rusqlite::types::ValueRef::Text(raw) => {
+                    std::str::from_utf8(raw).ok().map(str::to_owned)
+                }
+                _ => None,
+            },
             row.get::<_, String>(5)?,
             row.get::<_, i64>(6)?,
             row.get::<_, String>(7)?,
@@ -127,8 +137,13 @@ pub fn load(root: &Path) -> Result<Vec<Conversation>> {
         };
         // The index can also contain old IDE-only and remote histories. Do not
         // present those as locally resumable CLI sessions.
-        let Some(workspace) = local_workspace(&workspaces)
-            .with_context(|| format!("read Antigravity workspace for {id}"))?
+        // A bad row must not take every other chat out of the browser. Skip
+        // only that row; never repair, guess its workspace, or rewrite the
+        // native index. Deletion still checks child links directly in SQL,
+        // including hidden/skipped rows, before changing any history.
+        let Some(workspace) = local_workspace(workspaces.as_deref().unwrap_or(""))
+            .ok()
+            .flatten()
         else {
             continue;
         };
@@ -231,6 +246,7 @@ fn writable_index(root: &Path) -> Result<Connection> {
             kind == "table"
                 && (name == "conversation_summaries"
                     || name == "search_schema_version"
+                    || name == "conversation_parents"
                     || name == "conversations_fts"
                     || name.starts_with("conversations_fts_")
                     || name.starts_with("sqlite_")),
@@ -238,6 +254,11 @@ fn writable_index(root: &Path) -> Result<Connection> {
         );
     }
     drop(statement);
+    let parents = table_columns(&conn, "conversation_parents")?;
+    anyhow::ensure!(
+        parents.is_empty() || parents == ["conversation_id", "parent_id"],
+        "unrecognised Antigravity parent index schema; no history changed"
+    );
     Ok(conn)
 }
 
@@ -399,7 +420,11 @@ pub fn delete(sessions: &[crate::session::SessionRecord]) -> Result<String> {
         );
     }
     let mut tables = Vec::new();
-    for table in ["conversation_summaries", "conversations_fts"] {
+    for table in [
+        "conversation_summaries",
+        "conversations_fts",
+        "conversation_parents",
+    ] {
         let columns = table_columns(&tx, table)?;
         if columns.is_empty() {
             continue;
@@ -440,6 +465,23 @@ pub fn delete(sessions: &[crate::session::SessionRecord]) -> Result<String> {
             ""
         };
         let mut query=tx.prepare(&format!("SELECT conversation_id FROM conversation_summaries WHERE parent_conversation_id IN ({}){nested}",placeholders(ids.len())))?;
+        for child in query.query_map(rusqlite::params_from_iter(&ids), |r| r.get::<_, String>(0))? {
+            anyhow::ensure!(
+                ids.contains(&child?),
+                "select the connected child conversations too; no history deleted"
+            );
+        }
+    }
+    if !table_columns(&tx, "conversation_parents")?.is_empty() {
+        // The newer parent lookup index can expose a hidden descendant absent
+        // from the summary list. A depth-zero fork remains an independent chat;
+        // preserve its mapping just as we preserve its summary parent pointer.
+        let nested = if summary_columns.iter().any(|c| c == "nesting_depth") {
+            "s.conversation_id IS NULL OR coalesce(s.nesting_depth,0) > 0"
+        } else {
+            "1"
+        };
+        let mut query = tx.prepare(&format!("SELECT p.conversation_id FROM conversation_parents p LEFT JOIN conversation_summaries s ON s.conversation_id=p.conversation_id WHERE p.parent_id IN ({}) AND ({nested})", placeholders(ids.len())))?;
         for child in query.query_map(rusqlite::params_from_iter(&ids), |r| r.get::<_, String>(0))? {
             anyhow::ensure!(
                 ids.contains(&child?),
@@ -590,7 +632,7 @@ pub fn restore(backup: &crate::local_store::Backup) -> Result<()> {
         anyhow::ensure!(
             matches!(
                 table.table.as_str(),
-                "conversation_summaries" | "conversations_fts"
+                "conversation_summaries" | "conversations_fts" | "conversation_parents"
             ),
             "invalid recovery table"
         );
@@ -772,6 +814,9 @@ mod tests {
                 .is_none()
         );
         assert!(local_workspace("not json").is_err());
+        for empty in ["", "  \n", "null", "[]"] {
+            assert!(local_workspace(empty).unwrap().is_none());
+        }
     }
 
     #[test]
@@ -818,6 +863,26 @@ mod tests {
         fs::write(root.join("conversations/live.db-shm"), [0u8; 128]).unwrap();
         fs::write(root.join("conversations/older.db"), [0u8; 256]).unwrap();
         fs::write(root.join("escape.db"), [0u8; 128]).unwrap();
+        for (i, workspace) in [
+            None,
+            Some(""),
+            Some("null"),
+            Some("  "),
+            Some("{"),
+            Some("{}"),
+            Some("[17]"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let id = format!("incomplete-{i}");
+            writer.execute("INSERT INTO conversation_summaries VALUES (?1,'Incomplete','Do not alter','2026-12-06T10:00:00Z',?2)", rusqlite::params![id, workspace]).unwrap();
+            fs::write(
+                root.join(format!("conversations/{id}.db")),
+                b"preserve incomplete history",
+            )
+            .unwrap();
+        }
         let before = fs::read(&index).unwrap();
         let wal_before = fs::read(root.join("conversation_summaries.db-wal")).unwrap();
         let loaded = load(root).unwrap();

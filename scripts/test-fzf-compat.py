@@ -8,7 +8,10 @@ import argparse
 import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import time
 
@@ -67,6 +70,78 @@ class Picker:
 
     def close(self):
         self.child.close(force=True)
+
+
+def antigravity_close_checks(binary, env, root, antigravity):
+    """Exercise the extra shutdown consent on a real TTY, only on owned data."""
+    native_bin = root / "lifecycle-bin"
+    native_bin.mkdir()
+    native = native_bin / "agy"
+    native.symlink_to(sys.executable)
+    ready = root / "native-ready"
+    with (antigravity / "conversations/ag-chat.db").open("rb") as history:
+        # A harmless native Python process retains the selected database FD.
+        # The real agy is never invoked and its processes are never inspected.
+        process = subprocess.Popen(
+            [str(native), "-c", "import pathlib,sys,time; pathlib.Path(sys.argv[1]).touch(); time.sleep(60)", str(ready)],
+            stdin=history, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        )
+    try:
+        deadline = time.monotonic() + 5
+        while not ready.exists():
+            assert process.poll() is None, process.stderr.read().decode()
+            assert time.monotonic() < deadline, "native fixture did not start"
+            time.sleep(0.01)
+        ps = shutil.which("ps")
+        assert ps
+        probe = native_bin / "ps"
+        probe.write_text(f"#!/bin/sh\n'{ps}' -p {process.pid} -o pid= -o stat= -o comm= -o args=\nexit 0\n")
+        probe.chmod(0o755)
+        close_env = dict(env, PATH=str(native_bin) + os.pathsep + env["PATH"])
+
+        def delete(close):
+            child = pexpect.spawn(str(binary), ["antigravity", "delete", "ag-chat"],
+                                  env=close_env, encoding="utf-8", timeout=10)
+            try:
+                child.expect_exact("Confirm delete? [y/N]")
+                child.sendline("y")
+                child.expect_exact("Close selected chat, then delete its local history? [y/N]")
+                child.sendline("y" if close else "n")
+                child.expect(pexpect.EOF)
+                output = child.before
+                child.close()
+                assert child.exitstatus == 0, output
+                return output
+            finally:
+                child.close(force=True)
+
+        output = delete(False)
+        assert "no processes stopped" in output, output
+        assert process.poll() is None
+        assert (antigravity / "conversations/ag-chat.db").exists()
+        assert (antigravity / "conversations/ag-agent.db").exists()
+        assert not (root / "config/recovery/antigravity").exists()
+        print("PASS: separate default-no shutdown confirmation cancels without stopping or deleting")
+
+        output = delete(True)
+        assert "Recovery backup:" in output, output
+        assert process.wait(timeout=5) != 0  # Expected SIGTERM, not a force-kill.
+        assert not (antigravity / "conversations/ag-chat.db").exists()
+        assert not (antigravity / "conversations/ag-agent.db").exists()
+        assert (antigravity / "conversations/ag-incomplete.db").exists()
+        backups = list((root / "config/recovery/antigravity").glob("backup-*"))
+        assert len(backups) == 1
+        restored = subprocess.run([str(binary), "antigravity", "recovery", "restore", backups[0].name],
+                                  env=close_env, capture_output=True, text=True, timeout=10)
+        assert restored.returncode == 0, restored.stderr
+        assert (antigravity / "conversations/ag-chat.db").exists()
+        assert (antigravity / "conversations/ag-agent.db").exists()
+        print("PASS: confirmed selected-chat shutdown, connected-agent deletion, and recovery")
+    finally:
+        if process.poll() is None:
+            process.terminate()
+        process.wait(timeout=5)
+        process.stderr.close()
 
 
 def main():
@@ -172,13 +247,17 @@ def main():
             db.execute("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                        ("ag-agent", "Antigravity agent review", "Check the release",
                         "2026-11-07 10:40:00+00:00", json.dumps([project.as_uri()]), "ag-chat", 1, "AGAuditAgent"))
-        for identity in ("ag-chat", "ag-agent"):
+            db.execute("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                       ("ag-incomplete", "INCOMPLETE_MUST_NOT_BE_LISTED", "Preserve this history",
+                        "2026-12-06 10:00:00+00:00", "", "", 0, ""))
+        for identity in ("ag-chat", "ag-agent", "ag-incomplete"):
             with sqlite3.connect(antigravity / f"conversations/{identity}.db") as db:
                 db.execute("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_payload BLOB)")
         env["CODEX_SESSION_HUB_ANTIGRAVITY_SESSION_ROOT"] = str(antigravity)
         picker = Picker(binary, env, ["__select"], provider="antigravity")
         try:
             picker.wait_for(lambda text: "ANTIGRAVITY_CANARY" in text, "Antigravity startup missing")
+            assert "INCOMPLETE_MUST_NOT_BE_LISTED" not in "\n".join(picker.screen.display)
             picker.child.send("title:ANTIGRAVITY_CANARY")
             picker.child.send("\x1b[B")
             picker.wait_for(lambda text: "AG_PREVIEW_CANARY" in text, "Antigravity preview missing")
@@ -315,6 +394,9 @@ def main():
         finally:
             picker.close()
         print("PASS: missing native CLI produces a clear error after menu selection")
+
+        if sys.platform == "linux":
+            antigravity_close_checks(binary, env, root, antigravity)
 
 
 if __name__ == "__main__":

@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.6.2
+
+- Keep `agx` usable after incomplete native workspace metadata (including an empty field after shutdown): skip only the unresolvable entry without rewriting its history, while retaining hidden-child deletion protection
+- Add `delete --wait-for-exit` on Linux, macOS, and Windows: wait for normal provider exit, refresh the reviewed selection, and proceed only after all safety checks; interactive deletion offers this when verified auto-close is unavailable
+- Keep the Windows console launcher waiting while the native CLI handles Ctrl+C/Ctrl+Break, without altering the native child's handlers
+
+- Explain Antigravity's Ctrl+C cancellation versus Ctrl+D exit, identify blocking writer PIDs, and keep the Unix launcher waiting when the native CLI handles a terminal interrupt
+- Offer separately confirmed Linux selected-chat shutdown before deletion; verify executable/ownership/open database files, use PID-reuse-safe handles, refresh the post-exit snapshot, and never stop unrelated writers or force-kill an unresponsive CLI
+- Keep `--yes`, dry runs, cleanup, and recovery from implicitly stopping processes; add explicit Antigravity `delete --close-running` consent for scripts
+- Ignore zombie processes and unrelated language servers in writer detection; handle Windows singleton process listings
+- Support scoped backup/delete/restore of Antigravity's newer `conversation_parents` index, preserving independent forks and refusing hidden descendants or unknown table layouts
+
 ## 0.6.1
 
 - Accept lowercase `-v` alongside `-V`, `--version`, and `version`, including shell-wrapper passthrough and provider-qualified commands

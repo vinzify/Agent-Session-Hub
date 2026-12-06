@@ -298,15 +298,134 @@ fn interactive_delete(
         ));
     }
     let mut index = AliasIndex::load(provider)?;
-    let targets = selected
+    let mut targets = selected
         .iter()
         .map(|entry| entry.session.clone())
         .collect::<Vec<_>>();
     if !confirm_delete(&targets)? {
         return Ok(());
     }
+    if provider == ProviderKind::Antigravity {
+        let Some(prepared) = prepare_antigravity_delete(&targets, false, false)? else {
+            return Ok(());
+        };
+        targets = prepared;
+    }
     delete_batch(provider, &targets, &mut index)?;
     index.save(provider)
+}
+
+// Only direct/picker deletion may offer a shutdown. Age-based cleanup and
+// recovery never stop processes. --yes alone does not grant shutdown consent.
+fn prepare_antigravity_delete(
+    targets: &[crate::session::SessionRecord],
+    close_running: bool,
+    wait_for_exit: bool,
+) -> Result<Option<Vec<crate::session::SessionRecord>>> {
+    let provider = ProviderKind::Antigravity;
+    let writers = crate::provider_process::writers(provider)?;
+    if writers.is_empty() {
+        return Ok(Some(targets.to_vec()));
+    }
+    let ids = targets
+        .iter()
+        .map(|s| s.session_id.clone())
+        .collect::<HashSet<_>>();
+    let blockers = crate::provider_process::describe(&writers);
+    let mut should_wait = wait_for_exit;
+    if !should_wait {
+        anyhow::ensure!(
+            close_running || io::stdin().is_terminal(),
+            "Close Antigravity first: {blockers}. Use Ctrl+D with an empty prompt, or add --wait-for-exit to wait safely on any platform. Linux also supports explicit --close-running. --yes alone never stops a process"
+        );
+        #[cfg(target_os = "linux")]
+        match crate::provider_process::ClosePlan::prepare(
+            writers,
+            &provider_session_root(provider),
+            ids.clone(),
+        ) {
+            Ok(plan) => {
+                eprintln!(
+                    "Selected chat is open: {}\nClosing sends SIGTERM to these verified CLI processes only. Any current turn will stop; project files are not reverted. The hub will not force-kill or close unrelated chats.",
+                    plan.description()
+                );
+                if !close_running
+                    && !confirm_action("Close selected chat, then delete its local history?")?
+                {
+                    eprintln!("Deletion cancelled; no processes stopped.");
+                    return Ok(None);
+                }
+                plan.stop()?;
+            }
+            Err(error) if close_running => return Err(error),
+            Err(error) => {
+                eprintln!("{error:#}");
+                should_wait = true;
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            anyhow::ensure!(
+                !close_running,
+                "Verified --close-running is available only on Linux; use --wait-for-exit on this platform. No processes stopped"
+            );
+            should_wait = true;
+        }
+    }
+    if should_wait {
+        eprintln!(
+            "Still open: {blockers}\nExit Antigravity chats with Ctrl+D in their terminals (empty prompt); Ctrl+C only cancels a turn. Close any listed IDE/background writer normally too. This hub command will not stop any process."
+        );
+        if !wait_for_exit
+            && !confirm_action(
+                "Wait up to 60 seconds for you to close these apps, then delete the reviewed history?",
+            )?
+        {
+            eprintln!("Deletion cancelled; no processes stopped.");
+            return Ok(None);
+        }
+        eprintln!(
+            "Waiting up to 60 seconds for Antigravity to exit; Ctrl+C cancels this deletion."
+        );
+        crate::provider_process::wait_until_idle(provider, std::time::Duration::from_secs(60))?;
+    }
+    crate::local_store::ensure_idle(provider)?;
+    // Shutdown can flush WALs, change sizes/activity, and finish subagents.
+    // Refresh from disk, but never silently add a newly created descendant.
+    let (_, sessions) = load_index_and_sessions(provider)?;
+    let display = display_sessions(&sessions);
+    let selected = display
+        .iter()
+        .filter(|s| ids.contains(&s.session.session_id))
+        .collect::<Vec<_>>();
+    let refreshed = with_connected_agents(&display, &selected);
+    anyhow::ensure!(
+        refreshed
+            .iter()
+            .map(|s| s.session.session_id.clone())
+            .collect::<HashSet<_>>()
+            == ids,
+        "Antigravity selection changed while closing; no history deleted. Review the chat and its agents again"
+    );
+    eprintln!("Antigravity exited. Rechecked history; preparing the recovery backup.");
+    Ok(Some(
+        refreshed.into_iter().map(|s| s.session.clone()).collect(),
+    ))
+}
+
+fn confirm_action(prompt: &str) -> Result<bool> {
+    anyhow::ensure!(
+        io::stdin().is_terminal(),
+        "confirmation requires an interactive terminal"
+    );
+    eprint!("{prompt} [y/N] ");
+    io::stderr().flush()?;
+    let mut answer = String::new();
+    io::stdin().read_line(&mut answer)?;
+    Ok(matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
 }
 
 fn delete_batch(
@@ -673,9 +792,24 @@ fn delete_command(provider: ProviderKind, args: &[String]) -> Result<()> {
             provider.display_name()
         ));
     }
+    let close_running = args.iter().any(|a| a == "--close-running");
+    let wait_for_exit = args.iter().any(|a| a == "--wait-for-exit");
+    anyhow::ensure!(
+        !(close_running || wait_for_exit) || provider == ProviderKind::Antigravity,
+        "--close-running and --wait-for-exit are supported only for Antigravity deletion"
+    );
+    anyhow::ensure!(
+        !(close_running && wait_for_exit),
+        "choose either --close-running or --wait-for-exit, not both"
+    );
     let values = args
         .iter()
-        .filter(|a| !matches!(a.as_str(), "--yes" | "--dry-run"))
+        .filter(|a| {
+            !matches!(
+                a.as_str(),
+                "--yes" | "--dry-run" | "--close-running" | "--wait-for-exit"
+            )
+        })
         .cloned()
         .collect::<Vec<_>>();
     if values.is_empty() {
@@ -691,7 +825,7 @@ fn delete_command(provider: ProviderKind, args: &[String]) -> Result<()> {
         })
         .collect::<Result<Vec<_>>>()?;
     let target_refs = with_connected_agents(&display, &selected);
-    let targets = target_refs
+    let mut targets = target_refs
         .into_iter()
         .map(|entry| entry.session.clone())
         .collect::<Vec<_>>();
@@ -719,6 +853,13 @@ fn delete_command(provider: ProviderKind, args: &[String]) -> Result<()> {
         }
     }
     let mut index = AliasIndex::load(provider)?;
+    if provider == ProviderKind::Antigravity {
+        let Some(prepared) = prepare_antigravity_delete(&targets, close_running, wait_for_exit)?
+        else {
+            return Ok(());
+        };
+        targets = prepared;
+    }
     delete_batch(provider, &targets, &mut index)?;
     for session in targets {
         println!("[deleted] {} Deleted from CLI history", session.session_id);
@@ -1219,10 +1360,10 @@ fn resume_provider(
             if let Some(project_path) = project_path.filter(|value| !value.trim().is_empty()) {
                 command.current_dir(project_path);
             }
-            let status = command.status().context("run agy")?;
-            if !status.success() {
-                return Err(anyhow!("Antigravity CLI resume failed"));
-            }
+            eprintln!(
+                "Antigravity: Ctrl+C interrupts a turn; Ctrl+D with an empty prompt exits the CLI."
+            );
+            crate::provider_process::run_antigravity(&mut command)?;
         }
     }
     Ok(())
@@ -1341,6 +1482,14 @@ fn usage(provider: ProviderKind) -> Result<()> {
             "{} delete <session-id...> [--dry-run] [--yes]",
             provider.launcher_name()
         );
+        if provider == ProviderKind::Antigravity {
+            println!(
+                "  --wait-for-exit: wait up to 60 seconds for manual native exit, then recheck/delete (all platforms; no processes stopped)"
+            );
+            println!(
+                "  --close-running: explicitly request verified selected-chat shutdown (Linux only; never closes unrelated chats)"
+            );
+        }
     }
     println!("{} cleanup [options]", provider.launcher_name());
     if matches!(provider, ProviderKind::Claude | ProviderKind::Antigravity) {

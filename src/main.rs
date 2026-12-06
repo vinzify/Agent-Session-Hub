@@ -10,6 +10,7 @@ mod git;
 mod local_store;
 mod paths;
 mod provider;
+mod provider_process;
 mod session;
 mod shell;
 mod update;

@@ -925,8 +925,18 @@ pub fn confirm_delete(sessions: &[SessionRecord]) -> Result<bool> {
         .any(|s| matches!(s.provider, ProviderKind::Claude | ProviderKind::Antigravity))
     {
         eprintln!(
-            "Local CLI history only. Close the provider first; a compressed recovery backup will remain until explicitly purged."
+            "Local CLI history only. A compressed recovery backup will remain until explicitly purged."
         );
+        if sessions
+            .iter()
+            .any(|s| s.provider == ProviderKind::Antigravity)
+        {
+            eprintln!(
+                "Antigravity: Ctrl+C interrupts a turn; Ctrl+D with an empty prompt exits. Deletion can wait for manual exit on any platform. Linux can also request a verified selected-chat exit; unrelated chats are never stopped automatically."
+            );
+        } else {
+            eprintln!("Close the provider and its background processes first.");
+        }
     }
     eprint!("Confirm delete? [y/N] ");
     io::stderr().flush()?;

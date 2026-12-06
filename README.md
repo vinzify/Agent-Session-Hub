@@ -159,6 +159,14 @@ cannot be resumed separately. Deleting a root includes its connected agents.
 For Claude, OpenCode, and Antigravity, deleting an expanded agent also includes
 its connected descendants; Codex retains its single-agent-log deletion behavior.
 
+Inside an **Antigravity chat**, `Ctrl+C` interrupts the current turn; it is not
+the exit shortcut. Use `Ctrl+D` with an empty prompt to exit the native CLI.
+This differs from `Ctrl+D` **in the hub picker**, which starts a deletion review.
+The hub prints this reminder when resuming an Antigravity conversation and, on
+Unix, keeps waiting when the native CLI handles a terminal interrupt.
+Windows console launches likewise keep the hub waiting while Antigravity handles
+Ctrl+C/Ctrl+Break; the native CLI's controls are unchanged.
+
 ### Direct commands
 
 ```sh
@@ -243,15 +251,49 @@ You can combine category flags. Ages accept hours, days, or weeks (`12h`, `7d`,
 
 ### Recoverable local-history deletion
 
-Claude and Antigravity deletion is an **offline operation**: close the provider
-and its background processes first (including Antigravity's IDE/language server
-when running). The hub refuses detected writers, changed files, symlinks, busy
-indexes, and unsupported Antigravity schemas rather than guessing how to edit
-them. Prefer the provider's own history controls if the hub refuses a new format.
+Antigravity browsing and offline history management are supported on **Linux,
+macOS, and Windows**. The following fixes and exit workflows ship in **v0.6.2**.
+If an interrupted native write leaves missing or malformed workspace metadata,
+the browser skips only that unresolvable entry and still lists valid chats. It
+does not guess a workspace, rewrite the index, or delete the skipped history.
+Hidden descendants remain protected from parent deletion. A damaged database or
+unsupported index schema still produces an error; use Antigravity's own controls
+to resolve incomplete entries.
+
+Claude and Antigravity deletion is an **offline operation**: the provider and
+its background processes must exit before history is edited. Blocker messages
+show process names and PIDs, never private command-line arguments. Unrelated
+editors' language servers and exited zombie processes are not treated as active
+Antigravity writers.
+
+On **Linux**, interactive Antigravity deletion can offer a separate, default-no
+confirmation to close the selected chat first. The hub verifies the native
+executable, current-user ownership, and open conversation database files; it
+does not trust launch arguments that may be stale after `/resume` or `/fork`.
+With explicit consent, it sends `SIGTERM`, waits up to five seconds, and reloads
+the history before creating a recovery backup. A current turn may be interrupted;
+existing project edits are not reverted. The hub never escalates to a force-kill.
+
+Unselected, shared, IDE, or unidentifiable writer processes are **not stopped**.
+Exit those manually with `Ctrl+D` in the relevant native CLI. Since offline
+deletion edits Antigravity's shared index, even another open chat can block it.
+Automatic closing is not available on macOS/Windows; cleanup and recovery never
+stop processes on any platform. On **all three platforms**, `--wait-for-exit`
+waits up to 60 seconds while you close the listed apps normally, then refreshes
+the selection before deletion. Interactive deletion offers this safe waiting
+flow when auto-close is unavailable. Ctrl+C cancels the waiting hub command;
+no process is stopped by waiting. A failed shutdown, changed agent selection,
+changed files, symlinks, busy index, or unknown schema prevents deletion. Prefer
+Antigravity's own history controls if the hub refuses a newer store format.
 
 ```sh
 agx delete <session-id> --dry-run
 agx delete <session-id> --yes
+# All platforms: exit listed native chats normally; delete after rechecking.
+agx delete <session-id> --yes --wait-for-exit
+# Linux: explicitly allow verified selected-chat shutdown too.
+# --yes alone never grants permission to stop a running process.
+agx delete <session-id> --yes --close-running
 
 sessionhub antigravity recovery list
 sessionhub antigravity recovery restore <backup-id>

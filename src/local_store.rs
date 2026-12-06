@@ -12,7 +12,6 @@ use std::{
     fs::{self, File},
     io::Read,
     path::{Component, Path, PathBuf},
-    process::Command,
     time::SystemTime,
 };
 
@@ -48,81 +47,8 @@ pub fn checked_path(root: &Path, relative: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn producer(provider: ProviderKind, name: &str, args: &str) -> bool {
-    let name = name
-        .replace('\\', "/")
-        .rsplit('/')
-        .next()
-        .unwrap_or(name)
-        .to_ascii_lowercase();
-    let args = args.to_ascii_lowercase();
-    match provider {
-        ProviderKind::Antigravity => {
-            name == "agy"
-                || name == "agy.exe"
-                || name.starts_with("antigravity")
-                || name.starts_with("language_server")
-        }
-        ProviderKind::Claude => {
-            name == "claude"
-                || name == "claude.exe"
-                || name == "claude-code"
-                || name == "claude-code.exe"
-                || ((name == "node" || name == "node.exe" || name == "bun" || name == "bun.exe")
-                    && (args.contains("claude-code")
-                        || args.contains("claude_agent_sdk")
-                        || args.contains("claude-agent-sdk")))
-        }
-        _ => false,
-    }
-}
-
 pub fn ensure_idle(provider: ProviderKind) -> Result<()> {
-    if !matches!(provider, ProviderKind::Claude | ProviderKind::Antigravity) {
-        return Ok(());
-    }
-    #[cfg(not(windows))]
-    let active = {
-        let output = Command::new("ps")
-            .args(["-A", "-o", "comm=", "-o", "args="])
-            .output()
-            .context("cannot verify running history writers; deletion refused")?;
-        ensure!(
-            output.status.success(),
-            "cannot inspect running history writers; deletion refused"
-        );
-        String::from_utf8_lossy(&output.stdout).lines().any(|line| {
-            let line = line.trim();
-            let split = line.find(char::is_whitespace).unwrap_or(line.len());
-            producer(provider, &line[..split], &line[split..])
-        })
-    };
-    #[cfg(windows)]
-    let active = {
-        let output = Command::new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", "[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); Get-CimInstance Win32_Process | Select-Object Name,CommandLine | ConvertTo-Json -Compress"]).output().context("cannot verify running history writers; deletion refused")?;
-        ensure!(
-            output.status.success(),
-            "cannot inspect running history writers; deletion refused"
-        );
-        let processes: Value = serde_json::from_slice(&output.stdout)?;
-        processes
-            .as_array()
-            .context("unexpected process listing")?
-            .iter()
-            .any(|p| {
-                producer(
-                    provider,
-                    p["Name"].as_str().unwrap_or(""),
-                    p["CommandLine"].as_str().unwrap_or(""),
-                )
-            })
-    };
-    ensure!(
-        !active,
-        "Close {} and its background processes before deleting or restoring local history",
-        provider.display_name()
-    );
-    Ok(())
+    crate::provider_process::ensure_idle(provider)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -586,26 +512,6 @@ mod tests {
             "new user history"
         );
         assert_eq!(fs::read_to_string(retained.join("1")).unwrap(), "b.jsonl");
-    }
-    #[test]
-    fn detects_producers_without_matching_shells_or_the_hub() {
-        assert!(producer(ProviderKind::Antigravity, "agy", ""));
-        assert!(producer(
-            ProviderKind::Antigravity,
-            "language_server_linux_x64",
-            ""
-        ));
-        assert!(!producer(ProviderKind::Antigravity, "agx", ""));
-        assert!(!producer(
-            ProviderKind::Claude,
-            "bash",
-            "claude mention in a script"
-        ));
-        assert!(producer(
-            ProviderKind::Claude,
-            "node",
-            "/usr/bin/node /npm/claude-code/cli.js"
-        ));
     }
     #[test]
     fn rejects_escaping_and_symlink_paths() {

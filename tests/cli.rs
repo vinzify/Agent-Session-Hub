@@ -346,7 +346,9 @@ fn antigravity_delete_and_restore_preserve_unrelated_rows_caches_aliases_and_pro
         INSERT INTO conversation_summaries SELECT 'ag-child','Worker','Child preview',last_modified_time,workspace_uris,'ag-chat',1,'Worker',0 FROM conversation_summaries WHERE conversation_id='ag-chat';
         INSERT INTO conversation_summaries SELECT 'keep','Keep','Keep preview',last_modified_time,workspace_uris,'ag-chat',0,'',0 FROM conversation_summaries WHERE conversation_id='ag-chat';
         CREATE VIRTUAL TABLE conversations_fts USING fts5(conversation_id UNINDEXED,title,body);
-        INSERT INTO conversations_fts VALUES('ag-chat','Root','Root transcript'),('ag-child','Child','Child transcript'),('keep','Keep','Keep transcript');").unwrap();
+        INSERT INTO conversations_fts VALUES('ag-chat','Root','Root transcript'),('ag-child','Child','Child transcript'),('keep','Keep','Keep transcript');
+        CREATE TABLE conversation_parents (conversation_id TEXT PRIMARY KEY, parent_id TEXT NOT NULL) WITHOUT ROWID;
+        INSERT INTO conversation_parents VALUES('ag-chat',''),('ag-child','ag-chat'),('keep','ag-chat');").unwrap();
     for id in ["ag-child", "keep"] {
         let db = rusqlite::Connection::open(root.join(format!("sessions/conversations/{id}.db")))
             .unwrap();
@@ -392,6 +394,15 @@ fn antigravity_delete_and_restore_preserve_unrelated_rows_caches_aliases_and_pro
     assert!(!root.join("sessions/conversations/ag-child.db").exists());
     assert!(root.join("sessions/conversations/keep.db").exists());
     assert_eq!(
+        conn.query_row(
+            "SELECT conversation_id FROM conversation_parents",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "keep"
+    );
+    assert_eq!(
         conn.query_row("SELECT count(*) FROM conversation_summaries", [], |r| r
             .get::<_, i64>(0))
             .unwrap(),
@@ -430,6 +441,12 @@ fn antigravity_delete_and_restore_preserve_unrelated_rows_caches_aliases_and_pro
     assert_eq!(
         fs::read(root.join("sessions/conversations/ag-chat.db")).unwrap(),
         original
+    );
+    assert_eq!(
+        conn.query_row("SELECT count(*) FROM conversation_parents", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        3
     );
     assert_eq!(
         conn.query_row("SELECT count(*) FROM conversation_summaries", [], |r| r
@@ -487,7 +504,15 @@ fn antigravity_delete_and_restore_preserve_unrelated_rows_caches_aliases_and_pro
 
 #[test]
 fn antigravity_deletion_fails_closed_on_active_busy_corrupt_or_unknown_stores() {
-    for scenario in ["active", "busy", "corrupt cache", "unknown table"] {
+    for scenario in [
+        "active",
+        "busy",
+        "corrupt cache",
+        "unknown table",
+        "unknown parent schema",
+        "hidden parent index child",
+        "bad workspace child",
+    ] {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         let conn = antigravity_fixture(root);
@@ -496,6 +521,9 @@ fn antigravity_deletion_fails_closed_on_active_busy_corrupt_or_unknown_stores() 
             "busy"=>conn.execute_batch("BEGIN IMMEDIATE").unwrap(),
             "corrupt cache"=>{fs::create_dir(root.join("sessions/cache")).unwrap();fs::write(root.join("sessions/cache/conversation_metadata.json"),b"{ damaged").unwrap();},
             "unknown table"=>conn.execute_batch("CREATE TABLE future_links (conversation_id TEXT)").unwrap(),
+            "unknown parent schema"=>conn.execute_batch("CREATE TABLE conversation_parents (conversation_id TEXT, parent_id TEXT, future_relation TEXT)").unwrap(),
+            "hidden parent index child"=>conn.execute_batch("CREATE TABLE conversation_parents (conversation_id TEXT PRIMARY KEY, parent_id TEXT NOT NULL) WITHOUT ROWID; INSERT INTO conversation_parents VALUES('hidden-child','ag-chat')").unwrap(),
+            "bad workspace child"=>conn.execute_batch("ALTER TABLE conversation_summaries ADD COLUMN parent_conversation_id TEXT DEFAULT ''; ALTER TABLE conversation_summaries ADD COLUMN nesting_depth INTEGER DEFAULT 0; INSERT INTO conversation_summaries SELECT 'hidden-child','Child','Preserve',last_modified_time,'','ag-chat',1 FROM conversation_summaries WHERE conversation_id='ag-chat'").unwrap(),
             _=>unreachable!(),
         }
         let path = root.join("sessions/conversations/ag-chat.db");
@@ -509,6 +537,112 @@ fn antigravity_deletion_fails_closed_on_active_busy_corrupt_or_unknown_stores() 
             !root.join("config/recovery/antigravity").exists(),
             "{scenario}"
         );
+    }
+}
+
+#[test]
+fn antigravity_browser_keeps_valid_chats_when_an_incomplete_workspace_row_exists() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let conn = antigravity_fixture(root);
+    for (id, value) in [("empty", Some("")), ("null", None), ("damaged", Some("{"))] {
+        conn.execute("INSERT INTO conversation_summaries SELECT ?1,'Incomplete','Do not alter',last_modified_time,?2 FROM conversation_summaries WHERE conversation_id='ag-chat'", rusqlite::params![id, value]).unwrap();
+        fs::copy(
+            root.join("sessions/conversations/ag-chat.db"),
+            root.join(format!("sessions/conversations/{id}.db")),
+        )
+        .unwrap();
+    }
+    let before = fs::read(root.join("sessions/conversation_summaries.db")).unwrap();
+    let output = cli(root, &["antigravity", "__query"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let rows = String::from_utf8(output.stdout).unwrap();
+    assert!(rows.contains("ag-chat"));
+    assert!(!rows.contains("Incomplete"));
+    assert_eq!(
+        fs::read(root.join("sessions/conversation_summaries.db")).unwrap(),
+        before
+    );
+    for id in ["empty", "null", "damaged"] {
+        assert!(
+            root.join(format!("sessions/conversations/{id}.db"))
+                .exists()
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn antigravity_wait_for_exit_reloads_history_and_refuses_new_descendants_without_signalling() {
+    use std::{
+        io::{BufRead, BufReader},
+        process::Stdio,
+    };
+    for new_child in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let conn = antigravity_fixture(root);
+        let mut command = history_action(
+            root,
+            &[
+                "antigravity",
+                "delete",
+                "ag-chat",
+                "--yes",
+                "--wait-for-exit",
+            ],
+        );
+        fs::write(
+            root.join("process-probe/ps"),
+            format!(
+                "#!/bin/sh\nif [ ! -e '{}' ]; then printf '123 S agy agy\\n'; fi\n",
+                root.join("closed").display()
+            ),
+        )
+        .unwrap();
+        let mut child = command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut error = BufReader::new(child.stderr.take().unwrap());
+        let mut messages = String::new();
+        loop {
+            let mut line = String::new();
+            assert!(error.read_line(&mut line).unwrap() > 0, "{messages}");
+            messages.push_str(&line);
+            if line.contains("Waiting up to 60 seconds") {
+                break;
+            }
+        }
+        if new_child {
+            conn.execute_batch("ALTER TABLE conversation_summaries ADD COLUMN parent_conversation_id TEXT DEFAULT ''; ALTER TABLE conversation_summaries ADD COLUMN nesting_depth INTEGER DEFAULT 0; INSERT INTO conversation_summaries SELECT 'new-child','New child','Keep',last_modified_time,workspace_uris,'ag-chat',1 FROM conversation_summaries WHERE conversation_id='ag-chat'").unwrap();
+            fs::copy(
+                root.join("sessions/conversations/ag-chat.db"),
+                root.join("sessions/conversations/new-child.db"),
+            )
+            .unwrap();
+        } else {
+            conn.execute_batch("UPDATE conversation_summaries SET last_modified_time='2026-12-06T12:00:00Z' WHERE conversation_id='ag-chat'").unwrap();
+        }
+        fs::write(root.join("closed"), b"fixture closed normally").unwrap();
+        std::io::Read::read_to_string(&mut error, &mut messages).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.success(), !new_child, "{messages}");
+        assert!(!messages.contains("SIGTERM"));
+        if new_child {
+            assert!(messages.contains("selection changed"));
+            assert!(root.join("sessions/conversations/ag-chat.db").exists());
+            assert!(root.join("sessions/conversations/new-child.db").exists());
+            assert!(!root.join("config/recovery/antigravity").exists());
+        } else {
+            assert!(!root.join("sessions/conversations/ag-chat.db").exists());
+            only_backup(root, "antigravity");
+        }
     }
 }
 
@@ -631,7 +765,7 @@ fn active_producer_or_history_symlink_blocks_local_deletion() {
     let _conn = antigravity_fixture(root);
     let mut command = history_action(root, &["antigravity", "delete", "ag-chat", "--yes"]);
     let ps = root.join("process-probe/ps");
-    fs::write(&ps, "#!/bin/sh\nprintf 'agy agy\\n'\n").unwrap();
+    fs::write(&ps, "#!/bin/sh\nprintf '123 S agy agy\\n'\n").unwrap();
     fs::set_permissions(ps, fs::Permissions::from_mode(0o755)).unwrap();
     let output = command.output().unwrap();
     assert!(!output.status.success());
@@ -649,6 +783,434 @@ fn active_producer_or_history_symlink_blocks_local_deletion() {
             .success()
     );
     assert_eq!(fs::read(outside).unwrap(), b"unrelated project file");
+}
+
+#[cfg(target_os = "linux")]
+mod antigravity_shutdown {
+    use super::*;
+    use std::{
+        os::unix::process::CommandExt,
+        process::{Child, Stdio},
+        time::{Duration, Instant},
+    };
+
+    // A real native executable with inherited read-only conversation FDs. Never
+    // run or signal the developer's agy, or query their real history in tests.
+    struct FixtureProcess(Child);
+    impl Drop for FixtureProcess {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn spawn(root: &Path, selected: bool, also_other: bool, ignore_term: bool) -> FixtureProcess {
+        spawn_fixture(root, selected, also_other, ignore_term, false)
+    }
+
+    fn spawn_fixture(
+        root: &Path,
+        selected: bool,
+        also_other: bool,
+        ignore_term: bool,
+        flush: bool,
+    ) -> FixtureProcess {
+        let bin = root.join("process-probe");
+        fs::create_dir_all(&bin).unwrap();
+        let binary = bin.join("agy");
+        if !binary.exists() {
+            let source = bin.join("main.rs");
+            fs::write(
+                &source,
+                r#"
+use std::{io::Write, sync::atomic::{AtomicBool, Ordering}, time::Duration};
+static STOP: AtomicBool = AtomicBool::new(false);
+extern "C" fn cancel(_: i32) {}
+extern "C" fn stop(_: i32) { STOP.store(true, Ordering::SeqCst); }
+unsafe extern "C" { fn signal(sig: i32, handler: usize) -> usize; }
+fn main() {
+    unsafe { signal(2, cancel as *const () as usize); }
+    let flush = std::env::var_os("ASH_TEST_FLUSH_PATH");
+    if flush.is_some() { unsafe { signal(15, stop as *const () as usize); } }
+    if let Some(ready) = std::env::var_os("ASH_TEST_READY_PATH") { std::fs::write(ready, b"ready").unwrap(); }
+    let stop_file = std::env::var_os("ASH_TEST_STOP_FILE");
+    for _ in 0..6000 {
+        if STOP.load(Ordering::SeqCst) { break; }
+        if stop_file.as_ref().is_some_and(|p| std::path::Path::new(p).exists()) { return; }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if let Some(path) = flush {
+        // Simulate an opaque history flush before exit, changing the snapshot.
+        std::fs::OpenOptions::new().append(true).open(path).unwrap().write_all(&[0; 4096]).unwrap();
+    }
+}
+"#,
+            )
+            .unwrap();
+            let output = Command::new("rustc")
+                .arg(source)
+                .arg("-o")
+                .arg(&binary)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let mut command = Command::new(&binary);
+        command.stderr(Stdio::null());
+        let input = if selected { "ag-chat" } else { "keep" };
+        let path = root.join(format!("sessions/conversations/{input}.db"));
+        if flush {
+            command.env("ASH_TEST_FLUSH_PATH", &path);
+        }
+        command.stdin(fs::File::open(&path).unwrap());
+        if also_other {
+            command.stdout(fs::File::open(root.join("sessions/conversations/keep.db")).unwrap());
+        } else {
+            command.stdout(Stdio::null());
+        }
+        if ignore_term {
+            // SAFETY: only changes a signal disposition in this test child
+            // before exec. No allocation, locks, or parent process mutation.
+            unsafe {
+                command.pre_exec(|| {
+                    libc::signal(libc::SIGTERM, libc::SIG_IGN);
+                    Ok(())
+                });
+            }
+        }
+        let mut child = FixtureProcess(command.spawn().unwrap());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while fs::read_link(format!("/proc/{}/exe", child.0.id()))
+            .ok()
+            .as_ref()
+            != Some(&binary.canonicalize().unwrap())
+        {
+            assert!(Instant::now() < deadline, "fixture did not exec");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(
+            child.0.try_wait().unwrap().is_none(),
+            "fixture exited early"
+        );
+        child
+    }
+
+    fn command(root: &Path, args: &[&str], pids: &[u32]) -> Command {
+        let command = history_action(root, args);
+        let pid_list = pids
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let ps = which::which("ps").unwrap();
+        fs::write(
+            root.join("process-probe/ps"),
+            format!(
+                "#!/bin/sh\n'{}' -p '{}' -o pid= -o stat= -o comm= -o args=\nexit 0\n",
+                ps.display(),
+                pid_list
+            ),
+        )
+        .unwrap();
+        command
+    }
+
+    fn fixture(root: &Path) -> rusqlite::Connection {
+        let conn = antigravity_fixture(root);
+        fs::copy(
+            root.join("sessions/conversations/ag-chat.db"),
+            root.join("sessions/conversations/keep.db"),
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn explicit_close_stops_only_verified_process_then_deletes_and_recovers() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let _conn = fixture(root);
+        let before = fs::metadata(root.join("sessions/conversations/ag-chat.db"))
+            .unwrap()
+            .len();
+        let mut child = spawn_fixture(root, true, false, false, true);
+        let output = command(
+            root,
+            &[
+                "antigravity",
+                "delete",
+                "ag-chat",
+                "--yes",
+                "--close-running",
+            ],
+            &[child.0.id()],
+        )
+        .output()
+        .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(child.0.try_wait().unwrap().is_some());
+        assert!(!root.join("sessions/conversations/ag-chat.db").exists());
+        assert!(root.join("sessions/conversations/keep.db").exists());
+        let id = only_backup(root, "antigravity");
+        let restored = history_action(root, &["antigravity", "recovery", "restore", &id])
+            .output()
+            .unwrap();
+        assert!(
+            restored.status.success(),
+            "{}",
+            String::from_utf8_lossy(&restored.stderr)
+        );
+        assert!(root.join("sessions/conversations/ag-chat.db").exists());
+        assert_eq!(
+            fs::metadata(root.join("sessions/conversations/ag-chat.db"))
+                .unwrap()
+                .len(),
+            before + 4096
+        );
+    }
+
+    #[test]
+    fn terminal_sigint_keeps_hub_waiting_for_the_native_cli_and_exit_is_clean() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let _conn = fixture(root);
+        // Compile the isolated native stub, then release the standalone instance.
+        drop(spawn(root, true, false, false));
+        let ready = root.join("ready");
+        let stop = root.join("stop");
+        let path = std::env::join_paths(std::iter::once(root.join("process-probe")).chain(
+            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+        ))
+        .unwrap();
+        let mut command = cli_command(root, &["antigravity", "--resume", "ag-chat"]);
+        command
+            .env("PATH", path)
+            .env("ASH_TEST_READY_PATH", &ready)
+            .env("ASH_TEST_STOP_FILE", &stop)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0);
+        struct Group(Child, std::path::PathBuf);
+        impl Drop for Group {
+            fn drop(&mut self) {
+                // Ask the native fixture to exit even if an assertion fails;
+                // only the directly owned Child is ever forcibly cleaned up.
+                let _ = fs::write(&self.1, b"exit");
+                std::thread::sleep(Duration::from_millis(30));
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let mut group = Group(command.spawn().unwrap(), stop.clone());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ready.exists() {
+            assert!(Instant::now() < deadline, "native fixture did not start");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            unsafe { libc::kill(-(group.0.id() as i32), libc::SIGINT) },
+            0
+        );
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            group.0.try_wait().unwrap().is_none(),
+            "hub must not abandon its still-running native child"
+        );
+        fs::write(stop, b"exit").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(status) = group.0.try_wait().unwrap() {
+                assert!(status.success());
+                break;
+            }
+            assert!(Instant::now() < deadline, "hub did not reap the native CLI");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn yes_alone_and_dry_run_never_stop_a_process() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let _conn = fixture(root);
+        let mut child = spawn(root, true, false, false);
+        for dry_run in [false, true] {
+            let args = if dry_run {
+                vec![
+                    "antigravity",
+                    "delete",
+                    "ag-chat",
+                    "--dry-run",
+                    "--close-running",
+                ]
+            } else {
+                vec!["antigravity", "delete", "ag-chat", "--yes"]
+            };
+            let output = command(root, &args, &[child.0.id()]).output().unwrap();
+            assert_eq!(
+                output.status.success(),
+                dry_run,
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(child.0.try_wait().unwrap().is_none());
+            assert!(root.join("sessions/conversations/ag-chat.db").exists());
+            assert!(!root.join("config/recovery/antigravity").exists());
+        }
+    }
+
+    #[test]
+    fn unrelated_or_shared_chat_refuses_before_stopping_any_process() {
+        for shared in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let _conn = fixture(root);
+            let mut selected = spawn(root, true, shared, false);
+            let mut other = spawn(root, false, false, false);
+            let output = command(
+                root,
+                &[
+                    "antigravity",
+                    "delete",
+                    "ag-chat",
+                    "--yes",
+                    "--close-running",
+                ],
+                &[selected.0.id(), other.0.id()],
+            )
+            .output()
+            .unwrap();
+            assert!(!output.status.success());
+            assert!(String::from_utf8_lossy(&output.stderr).contains("No processes stopped"));
+            assert!(selected.0.try_wait().unwrap().is_none());
+            assert!(other.0.try_wait().unwrap().is_none());
+            assert!(root.join("sessions/conversations/ag-chat.db").exists());
+            assert!(!root.join("config/recovery/antigravity").exists());
+        }
+    }
+
+    #[test]
+    fn missing_ownership_proof_or_wrong_executable_never_signals() {
+        for wrong_exe in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let _conn = fixture(root);
+            let mut child = spawn(root, true, false, false);
+            let mut command = command(
+                root,
+                &[
+                    "antigravity",
+                    "delete",
+                    "ag-chat",
+                    "--yes",
+                    "--close-running",
+                ],
+                &[child.0.id()],
+            );
+            if wrong_exe {
+                // Make the installed native binary differ from the live one.
+                fs::rename(
+                    root.join("process-probe/agy"),
+                    root.join("process-probe/old-agy"),
+                )
+                .unwrap();
+                fs::copy(
+                    which::which("true").unwrap(),
+                    root.join("process-probe/agy"),
+                )
+                .unwrap();
+            } else {
+                // Selection is not held by this process, even though its name
+                // and (potentially stale) launch arguments claim otherwise.
+                fs::write(
+                    root.join("process-probe/ps"),
+                    format!(
+                        "#!/bin/sh\nprintf '{} S agy agy --conversation ag-chat\\n'\n",
+                        std::process::id()
+                    ),
+                )
+                .unwrap();
+                // /proc/self in the hub is not this test's PID, and the test's
+                // executable must not be mistaken for agy or signalled.
+            }
+            let output = command.output().unwrap();
+            assert!(!output.status.success());
+            assert!(child.0.try_wait().unwrap().is_none());
+            assert!(root.join("sessions/conversations/ag-chat.db").exists());
+            assert!(!root.join("config/recovery/antigravity").exists());
+        }
+    }
+
+    #[test]
+    fn matching_executable_and_stale_resume_argument_without_open_database_is_not_proof() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let _conn = fixture(root);
+        drop(spawn(root, true, false, false));
+        let mut child = FixtureProcess(
+            Command::new(root.join("process-probe/agy"))
+                .args(["--conversation", "ag-chat"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        std::thread::sleep(Duration::from_millis(30));
+        let output = command(
+            root,
+            &[
+                "antigravity",
+                "delete",
+                "ag-chat",
+                "--yes",
+                "--close-running",
+            ],
+            &[child.0.id()],
+        )
+        .output()
+        .unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("launch arguments are not proof"));
+        assert!(child.0.try_wait().unwrap().is_none());
+        assert!(root.join("sessions/conversations/ag-chat.db").exists());
+        assert!(!root.join("config/recovery/antigravity").exists());
+    }
+
+    #[test]
+    fn unresponsive_cli_is_not_force_killed_and_history_is_unchanged() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let _conn = fixture(root);
+        let mut child = spawn(root, true, false, true);
+        let output = command(
+            root,
+            &[
+                "antigravity",
+                "delete",
+                "ag-chat",
+                "--yes",
+                "--close-running",
+            ],
+            &[child.0.id()],
+        )
+        .output()
+        .unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("will not force-kill"));
+        assert!(child.0.try_wait().unwrap().is_none());
+        assert!(root.join("sessions/conversations/ag-chat.db").exists());
+        assert!(!root.join("config/recovery/antigravity").exists());
+    }
 }
 
 #[test]
