@@ -65,7 +65,19 @@ Aliases, relative ages, project existence, and live Git context are rebuilt from
 current data on each load. Recorded provider branch information takes precedence
 over the project's current branch when available. Claude's adjacent
 `history.jsonl` is also checked; a history change invalidates its metadata cache.
-OpenCode continues to load directly from SQLite.
+OpenCode loads directly from SQLite through a read-only connection with a bounded
+busy timeout. One read transaction keeps schema inspection, sessions, previews,
+sizes, and archived-descendant protection on a consistent snapshot. The reader
+uses `session_v2` whenever present, otherwise the legacy `session` table; it never
+merges stale legacy rows into the active v2 store or falls back to legacy after
+an unsupported v2 schema. No native migration or write is performed.
+Legacy previews join user `message` and text `part` records; v2 previews use
+`session_message` entries of type `user`, reading `data.text` in sequence order.
+V2 payload estimates include `session_message.data` and, when available,
+`session_part.data`; they exclude shared blob files and SQLite overhead.
+Nullable titles fall back to meaningful user previews. The optional workspace
+join is used only when both the session link and workspace ID/branch columns
+exist; otherwise current Git context supplies the branch.
 
 Antigravity CLI reads `conversation_summaries.db` with SQLite's read-only flag
 and a bounded busy timeout, including committed WAL updates from a running CLI.
@@ -93,8 +105,9 @@ conversation transcripts.
 Agent lineage is resolved from each provider's recorded metadata. Claude uses
 `<root>/subagents/**/agent-*.jsonl` paths and optional `parentAgentId` sidecars;
 agent IDs are path-scoped because their transcripts can reuse the root session
-ID. Sidecar changes invalidate cached lineage. OpenCode uses `session.parent_id`
-when available. Antigravity requires positive nesting depth as well as a parent,
+ID. Sidecar changes invalidate cached lineage. OpenCode uses the selected session
+table's `parent_id` when available; `fork_session_id` does not mark a subagent.
+Antigravity requires positive nesting depth as well as a parent,
 so ordinary forks remain independent. Missing parents stay orphaned; cycles and
 unreasonably deep chains fall back to standalone rows. Only Codex paths are
 eligible for security-scan grouping.

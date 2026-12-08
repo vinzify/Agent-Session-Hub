@@ -352,6 +352,38 @@ def main():
             db.execute("INSERT INTO session VALUES (?,?,?,?,?,?,NULL,NULL,NULL)",
                        ("op-chat", "op-chat", str(project), "OPENCODE_ROOT_CANARY plan release", 1, 1))
         env["CODEX_SESSION_HUB_OPENCODE_SESSION_ROOT"] = str(opencode)
+        picker = Picker(binary, env, ["__select"], provider="opencode")
+        try:
+            picker.wait_for(lambda text: "OPENCODE_ROOT_CANARY" in text, "Legacy OpenCode picker failed")
+            picker.finish("\x1b")
+        finally:
+            picker.close()
+        print("PASS: legacy OpenCode SQLite picker loading and cancellation")
+
+        # Match current OpenCode: branch-less workspace metadata plus v2
+        # sessions/messages, with legacy migration leftovers still present.
+        with sqlite3.connect(opencode / "opencode.db") as db:
+            db.executescript(
+                "DROP TABLE workspace;"
+                "CREATE TABLE workspace(id TEXT PRIMARY KEY,provider TEXT,binding TEXT,created_at INTEGER,last_used_at INTEGER);"
+                "CREATE TABLE session_v2(id TEXT PRIMARY KEY,slug TEXT,directory TEXT,title TEXT,time_created INTEGER,time_updated INTEGER,time_archived INTEGER,workspace_id TEXT,parent_id TEXT);"
+                "CREATE TABLE session_message(id TEXT PRIMARY KEY,session_id TEXT,type TEXT,seq INTEGER,data TEXT);"
+                "CREATE TABLE session_part(session_id TEXT,data TEXT);"
+                "INSERT INTO session_v2 SELECT * FROM session;"
+                "INSERT INTO session VALUES('legacy-ghost','old','','LEGACY_GHOST_CANARY',1,999999,NULL,NULL,NULL);"
+            )
+            db.execute("INSERT INTO session_message VALUES(?,?,?,?,?)", (
+                "op-msg", "op-chat", "user", 1, json.dumps({"text": "OPENCODE_V2_PREVIEW_CANARY review the plan"})))
+        picker = Picker(binary, env, ["__select"], provider="opencode")
+        try:
+            picker.wait_for(lambda text: "OPENCODE_ROOT_CANARY" in text, "Current OpenCode v2 picker failed")
+            picker.child.send("\x1b[B")
+            picker.wait_for(lambda text: "OPENCODE_V2_PREVIEW_CANARY" in text, "OpenCode v2 user preview missing")
+            assert "LEGACY_GHOST_CANARY" not in "\n".join(picker.screen.display)
+            picker.finish("\x1b")
+        finally:
+            picker.close()
+        print("PASS: OpenCode v2 branch-less workspace, typed user preview, legacy-shadow protection, and cancellation")
         for provider, native in (("codex", "codex"), ("claude", "claude"),
                                  ("opencode", "opencode"), ("antigravity", "agy")):
             stub = bin_dir / native

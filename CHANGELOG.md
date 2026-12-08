@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.4
+
+- Fix OpenCode browsing after workspace metadata no longer includes a `branch` column; use recorded branch metadata when available and current Git context otherwise
+- Read current OpenCode v2 sessions, typed user-message previews, and estimated message/part sizes, while retaining support for legacy databases
+- Treat the v2 store as authoritative when present so leftover migrated legacy rows cannot reappear as duplicate, archived, or deleted chats
+- Preserve agent grouping, local aliases, archived-descendant deletion protection, and alternate-store browse-only safety on both layouts; inspect history in a consistent read-only snapshot without migrating the native database
+- Add SQLite fixture and real-fzf regressions for both OpenCode layouts, nullable titles, preview ordering, independent forks, and unchanged database/WAL contents
+
 ## 0.6.3
 
 - Refresh terminal directory metadata when opening a selected workspace so Konsole directory-based headers follow the resumed project, without overriding custom tab-title formats

@@ -352,6 +352,11 @@ for the new Claude and Antigravity deletion paths.
 
 OpenCode stores sessions in a shared SQLite database. Its displayed sizes are
 estimates of session payloads, not guaranteed disk space reclaimed by deletion.
+From **v0.6.4**, the reader supports both legacy and v2 session layouts without
+modifying or migrating the native database. When v2 is present, leftover legacy
+rows are not merged back into the picker. Recorded branch metadata is optional; when absent,
+the hub uses the workspace's current Git branch.
+
 Agent grouping uses recorded parent relationships; it cannot reconstruct missing
 lineage. Antigravity forks are independent chats, not automatically classified as
 subagents. Per-session sizes exclude the hub's recovery backups; Claude sizes

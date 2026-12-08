@@ -1338,6 +1338,63 @@ fn claude_chat_cleanup_requires_confirmation_and_keeps_a_recoverable_copy() {
 }
 
 #[test]
+fn opencode_v2_query_preview_alias_and_alternate_root_safety_work_without_workspace_branch() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::create_dir(root.join("sessions")).unwrap();
+    let path = root.join("sessions/opencode.db");
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch("CREATE TABLE workspace(id TEXT PRIMARY KEY,provider TEXT,binding TEXT,created_at INTEGER,last_used_at INTEGER);
+        CREATE TABLE session_v2(id TEXT PRIMARY KEY,slug TEXT,directory TEXT,title TEXT,time_created INTEGER,time_updated INTEGER,time_archived INTEGER,parent_id TEXT,workspace_id TEXT);
+        CREATE TABLE session_message(id TEXT PRIMARY KEY,session_id TEXT,type TEXT,seq INTEGER,data TEXT);
+        CREATE TABLE session_part(session_id TEXT,data TEXT);
+        CREATE TABLE session(id TEXT,slug TEXT,directory TEXT,title TEXT,time_created INTEGER,time_updated INTEGER,time_archived INTEGER);
+        INSERT INTO session VALUES('op-v2','old','','STALE_LEGACY_CANARY',1,999999,NULL);
+        INSERT INTO session_v2 VALUES('op-v2','new','',NULL,1,2,NULL,NULL,NULL);
+        INSERT INTO session_message VALUES('msg','op-v2','user',1,'{\"text\":\"OPENCODE_V2_PREVIEW_CANARY\"}');").unwrap();
+    let command = |args: &[&str]| {
+        let mut command = cli_command(root, args);
+        command.env(
+            "CODEX_SESSION_HUB_OPENCODE_SESSION_ROOT",
+            root.join("sessions"),
+        );
+        command
+    };
+    let before = fs::read(&path).unwrap();
+    let query = command(&["opencode", "__query"]).output().unwrap();
+    assert!(
+        query.status.success(),
+        "{}",
+        String::from_utf8_lossy(&query.stderr)
+    );
+    let text = String::from_utf8(query.stdout).unwrap();
+    assert!(text.contains("OPENCODE_V2_PREVIEW_CANARY"));
+    assert!(!text.contains("STALE_LEGACY_CANARY"));
+    let renamed = command(&["opencode", "rename", "op-v2", "--name", "My v2 chat"])
+        .output()
+        .unwrap();
+    assert!(
+        renamed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&renamed.stderr)
+    );
+    let preview = command(&["opencode", "__preview", "S:opencode:op-v2"])
+        .output()
+        .unwrap();
+    assert!(preview.status.success());
+    assert!(String::from_utf8_lossy(&preview.stdout).contains("My v2 chat"));
+    let deleted = command(&["opencode", "delete", "op-v2", "--yes"])
+        .output()
+        .unwrap();
+    assert!(!deleted.status.success());
+    assert!(
+        String::from_utf8_lossy(&deleted.stderr)
+            .contains("alternate hub session roots are browse-only")
+    );
+    assert_eq!(fs::read(path).unwrap(), before);
+}
+
+#[test]
 fn alternate_opencode_store_is_browse_only_and_native_delete_is_not_invoked() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

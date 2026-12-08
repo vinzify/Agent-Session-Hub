@@ -645,10 +645,62 @@ fn read_claude_session_file(
     }))
 }
 
-fn opencode_preview_index(conn: &Connection) -> Result<HashMap<String, String>> {
-    let mut statement = conn.prepare(
-        "select m.session_id, m.data, p.data from message m join part p on p.message_id = m.id order by m.time_created asc, p.time_created asc",
-    )?;
+#[derive(Clone, Copy)]
+enum OpenCodeLayout {
+    Legacy,
+    V2,
+}
+
+impl OpenCodeLayout {
+    fn session_table(self) -> &'static str {
+        match self {
+            Self::Legacy => "session",
+            Self::V2 => "session_v2",
+        }
+    }
+}
+
+fn require_opencode_columns(
+    conn: &Connection,
+    table: &str,
+    required: &[&str],
+) -> Result<Vec<String>> {
+    let columns = crate::antigravity::table_columns(conn, table)?;
+    anyhow::ensure!(
+        required
+            .iter()
+            .all(|name| columns.iter().any(|column| column == name)),
+        "unsupported OpenCode {table} schema; required columns: {} (history left unchanged)",
+        required.join(", ")
+    );
+    Ok(columns)
+}
+
+fn opencode_preview_index(
+    conn: &Connection,
+    layout: OpenCodeLayout,
+) -> Result<HashMap<String, String>> {
+    let query = match layout {
+        OpenCodeLayout::Legacy => {
+            require_opencode_columns(
+                conn,
+                "message",
+                &["id", "session_id", "time_created", "data"],
+            )?;
+            require_opencode_columns(conn, "part", &["message_id", "time_created", "data"])?;
+            "select m.session_id, m.data, p.data from message m join part p on p.message_id = m.id order by m.time_created asc, p.time_created asc"
+        }
+        OpenCodeLayout::V2 => {
+            require_opencode_columns(
+                conn,
+                "session_message",
+                &["id", "session_id", "type", "seq", "data"],
+            )?;
+            // v2 user text lives on the typed message, not in assistant parts.
+            "select session_id, data, NULL from session_message where type='user' order by session_id, seq, id"
+        }
+    };
+    let mut statement = conn.prepare(query)?;
     let mut rows = statement.query([])?;
     let mut previews = HashMap::new();
     let mut fallbacks = HashMap::new();
@@ -656,23 +708,29 @@ fn opencode_preview_index(conn: &Connection) -> Result<HashMap<String, String>> 
     while let Some(row) = rows.next()? {
         let session_id: String = row.get(0)?;
         let message_data: String = row.get(1)?;
-        let part_data: String = row.get(2)?;
+        let part_data: Option<String> = row.get(2)?;
 
         let Ok(message) = serde_json::from_str::<Value>(&message_data) else {
             continue;
         };
-        if strv(&message, "role") != "user" {
-            continue;
-        }
-
-        let Ok(part) = serde_json::from_str::<Value>(&part_data) else {
-            continue;
+        let candidate = match layout {
+            OpenCodeLayout::Legacy => {
+                if strv(&message, "role") != "user" {
+                    continue;
+                }
+                let Some(part_data) = part_data else {
+                    continue;
+                };
+                let Ok(part) = serde_json::from_str::<Value>(&part_data) else {
+                    continue;
+                };
+                if strv(&part, "type") != "text" {
+                    continue;
+                }
+                strv(&part, "text")
+            }
+            OpenCodeLayout::V2 => strv(&message, "text"),
         };
-        if strv(&part, "type") != "text" {
-            continue;
-        }
-
-        let candidate = strv(&part, "text");
         if candidate.trim().is_empty() {
             continue;
         }
@@ -708,18 +766,42 @@ fn add_opencode_storage_sizes(
     Ok(())
 }
 
-fn opencode_storage_sizes(conn: &Connection) -> Result<HashMap<String, u64>> {
+fn opencode_storage_sizes(
+    conn: &Connection,
+    layout: OpenCodeLayout,
+) -> Result<HashMap<String, u64>> {
     let mut sizes = HashMap::new();
-    add_opencode_storage_sizes(
-        conn,
-        "select session_id, coalesce(sum(length(cast(data as blob))), 0) from message group by session_id",
-        &mut sizes,
-    )?;
-    add_opencode_storage_sizes(
-        conn,
-        "select m.session_id, coalesce(sum(length(cast(p.data as blob))), 0) from part p join message m on m.id = p.message_id group by m.session_id",
-        &mut sizes,
-    )?;
+    match layout {
+        OpenCodeLayout::Legacy => {
+            add_opencode_storage_sizes(
+                conn,
+                "select session_id, coalesce(sum(length(cast(data as blob))), 0) from message group by session_id",
+                &mut sizes,
+            )?;
+            add_opencode_storage_sizes(
+                conn,
+                "select m.session_id, coalesce(sum(length(cast(p.data as blob))), 0) from part p join message m on m.id = p.message_id group by m.session_id",
+                &mut sizes,
+            )?;
+        }
+        OpenCodeLayout::V2 => {
+            add_opencode_storage_sizes(
+                conn,
+                "select session_id, coalesce(sum(length(cast(data as blob))), 0) from session_message group by session_id",
+                &mut sizes,
+            )?;
+            // Older v2 databases stored assistant content inside message JSON.
+            // Newer versions also have a separate session_part table.
+            if !crate::antigravity::table_columns(conn, "session_part")?.is_empty() {
+                require_opencode_columns(conn, "session_part", &["session_id", "data"])?;
+                add_opencode_storage_sizes(
+                    conn,
+                    "select session_id, coalesce(sum(length(cast(data as blob))), 0) from session_part group by session_id",
+                    &mut sizes,
+                )?;
+            }
+        }
+    }
     Ok(sizes)
 }
 
@@ -727,20 +809,55 @@ fn load_opencode_sessions_from_db(
     db_path: &Path,
     index: &AliasIndex,
 ) -> Result<Vec<SessionRecord>> {
-    let conn = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .with_context(|| format!("open {}", db_path.display()))?;
-    let previews = opencode_preview_index(&conn)?;
-    let storage_sizes = opencode_storage_sizes(&conn)?;
-    let has_parent = crate::antigravity::table_columns(&conn, "session")?
-        .iter()
-        .any(|c| c == "parent_id");
+    let mut connection =
+        Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .with_context(|| format!("open {}", db_path.display()))?;
+    connection.busy_timeout(std::time::Duration::from_millis(250))?;
+    // Keep schema, previews, rows, and archive/cascade checks on one read-only
+    // snapshot even while the native CLI writes or migrates its database.
+    let snapshot = connection.transaction()?;
+    let conn: &Connection = &snapshot;
+    // Match the native v2 session store. Never merge its legacy leftovers back
+    // into the picker (which could resurrect deleted/archived migrated chats).
+    let layout = if crate::antigravity::table_columns(conn, "session_v2")?.is_empty() {
+        OpenCodeLayout::Legacy
+    } else {
+        OpenCodeLayout::V2
+    };
+    let table = layout.session_table();
+    let columns = require_opencode_columns(
+        conn,
+        table,
+        &[
+            "id",
+            "slug",
+            "directory",
+            "title",
+            "time_created",
+            "time_updated",
+            "time_archived",
+        ],
+    )?;
+    let previews = opencode_preview_index(conn, layout)?;
+    let storage_sizes = opencode_storage_sizes(conn, layout)?;
+    let has_parent = columns.iter().any(|c| c == "parent_id");
     let parent = if has_parent {
         "coalesce(s.parent_id,'')"
     } else {
         "''"
     };
+    let workspace_columns = crate::antigravity::table_columns(conn, "workspace")?;
+    let has_branch = columns.iter().any(|c| c == "workspace_id")
+        && ["id", "branch"]
+            .iter()
+            .all(|name| workspace_columns.iter().any(|c| c == name));
+    let (branch, join) = if has_branch {
+        ("w.branch", "left join workspace w on w.id=s.workspace_id")
+    } else {
+        ("NULL", "")
+    };
     let mut statement = conn.prepare(&format!(
-        "select s.id, s.slug, s.directory, s.title, s.time_created, s.time_updated, w.branch, {parent} from session s left join workspace w on w.id = s.workspace_id where s.time_archived is null order by s.time_updated desc",
+        "select s.id, s.slug, s.directory, coalesce(s.title,''), s.time_created, s.time_updated, {branch}, {parent} from {table} s {join} where s.time_archived is null order by s.time_updated desc",
     ))?;
     let rows = statement.query_map([], |row| {
         Ok((
@@ -804,8 +921,9 @@ fn load_opencode_sessions_from_db(
     if has_parent {
         // Archived rows are intentionally absent from the picker. Do not let a
         // native cascading delete silently remove hidden descendants as well.
-        let mut statement =
-            conn.prepare("SELECT id,coalesce(parent_id,''),time_archived FROM session")?;
+        let mut statement = conn.prepare(&format!(
+            "SELECT id,coalesce(parent_id,''),time_archived FROM {table}"
+        ))?;
         let all = statement
             .query_map([], |row| {
                 Ok((
@@ -1508,6 +1626,217 @@ mod tests {
                 .any(|entry| entry.session.agent_nickname == "Ptolemy")
         );
         assert!(agent_match.iter().any(|entry| !entry.session.is_agent));
+    }
+
+    #[test]
+    fn opencode_workspace_branch_metadata_is_optional() {
+        for variant in [
+            "recorded",
+            "detached",
+            "null",
+            "modern",
+            "no workspace",
+            "no workspace id",
+            "no session link",
+        ] {
+            let temp = tempdir().unwrap();
+            let project = temp.path().join("project");
+            let init = std::process::Command::new("git")
+                .args(["init", "-b", "live-branch"])
+                .arg(&project)
+                .output()
+                .unwrap();
+            assert!(init.status.success());
+            let path = temp.path().join("opencode.db");
+            let conn = Connection::open(&path).unwrap();
+            let link = if variant == "no session link" {
+                ""
+            } else {
+                ", workspace_id TEXT DEFAULT 'workspace'"
+            };
+            conn.execute_batch(&format!("CREATE TABLE session (id TEXT PRIMARY KEY,slug TEXT,directory TEXT,title TEXT,time_created INTEGER,time_updated INTEGER,time_archived INTEGER{link});
+                CREATE TABLE message (id TEXT,session_id TEXT,time_created INTEGER,data TEXT);
+                CREATE TABLE part (message_id TEXT,time_created INTEGER,data TEXT);")).unwrap();
+            match variant {
+                "recorded" | "detached" | "null" | "no session link" => {
+                    conn.execute_batch("CREATE TABLE workspace (id TEXT PRIMARY KEY, branch TEXT)").unwrap();
+                    let branch = match variant { "detached" => Some("HEAD"), "null" => None, _ => Some("recorded-branch") };
+                    conn.execute("INSERT INTO workspace VALUES('workspace',?1)", [branch]).unwrap();
+                }
+                "modern" => conn.execute_batch("CREATE TABLE workspace(id TEXT PRIMARY KEY,provider TEXT,binding TEXT,created_at INTEGER,last_used_at INTEGER)").unwrap(),
+                "no workspace id" => conn.execute_batch("CREATE TABLE workspace(provider TEXT,branch TEXT)").unwrap(),
+                "no workspace" => {},
+                _ => unreachable!(),
+            }
+            conn.execute("INSERT INTO session(id,slug,directory,title,time_created,time_updated) VALUES('chat','slug',?1,'Title',1,2)", [project.to_str().unwrap()]).unwrap();
+            let before = fs::read(&path).unwrap();
+            let rows = load_opencode_sessions_from_db(&path, &AliasIndex::default()).unwrap();
+            assert_eq!(rows.len(), 1, "{variant}");
+            assert_eq!(
+                rows[0].branch_display,
+                match variant {
+                    "recorded" => "recorded-branch",
+                    "detached" => "detached",
+                    _ => "live-branch",
+                },
+                "{variant}"
+            );
+            assert_eq!(
+                fs::read(path).unwrap(),
+                before,
+                "{variant}: browsing must not migrate or rewrite the store"
+            );
+        }
+    }
+
+    fn opencode_v2_fixture(root: &Path) -> Connection {
+        let project = root.join("project");
+        fs::create_dir(&project).unwrap();
+        let conn = Connection::open(root.join("opencode.db")).unwrap();
+        conn.execute_batch("PRAGMA journal_mode=WAL;
+            CREATE TABLE workspace(id TEXT PRIMARY KEY,provider TEXT,binding TEXT,created_at INTEGER,last_used_at INTEGER);
+            CREATE TABLE session_v2(id TEXT PRIMARY KEY,slug TEXT,directory TEXT,title TEXT,time_created INTEGER,time_updated INTEGER,time_archived INTEGER,parent_id TEXT,fork_session_id TEXT,workspace_id TEXT);
+            CREATE TABLE session_message(id TEXT PRIMARY KEY,session_id TEXT,type TEXT,seq INTEGER,time_created INTEGER,data TEXT);
+            CREATE TABLE session_part(message_id TEXT,session_id TEXT,ordinal INTEGER,type TEXT,time_created INTEGER,data TEXT);
+            CREATE TABLE session(id TEXT PRIMARY KEY,slug TEXT,directory TEXT,title TEXT,time_created INTEGER,time_updated INTEGER,time_archived INTEGER,parent_id TEXT);
+            INSERT INTO session VALUES('root','stale','','STALE_LEGACY_TITLE',1,999999,NULL,NULL),('legacy-only','gone','','DO_NOT_RESURRECT',1,999999,NULL,NULL);").unwrap();
+        for (id, title, parent, fork, archived) in [
+            ("root", None, None, None, None),
+            ("child", Some("Audit agent"), Some("root"), None, None),
+            (
+                "archived",
+                Some("Hidden child"),
+                Some("child"),
+                None,
+                Some(99),
+            ),
+            ("fork", Some("Independent fork"), None, Some("root"), None),
+        ] {
+            conn.execute(
+                "INSERT INTO session_v2 VALUES(?1,?1,?2,?3,1,2,?4,?5,?6,NULL)",
+                rusqlite::params![id, project.to_str().unwrap(), title, archived, parent, fork],
+            )
+            .unwrap();
+        }
+        for (id, kind, seq, data) in [
+            (
+                "assistant",
+                "assistant",
+                0,
+                r#"{"text":"DO_NOT_PREVIEW_ASSISTANT"}"#,
+            ),
+            ("broken", "user", 1, "{ damaged"),
+            (
+                "context",
+                "user",
+                2,
+                r##"{"text":"# AGENTS.md instructions for the project"}"##,
+            ),
+            (
+                "user",
+                "user",
+                3,
+                r#"{"text":"Design the dashboard with a clear hierarchy"}"#,
+            ),
+            (
+                "later",
+                "user",
+                4,
+                r#"{"text":"This later request must not replace the first"}"#,
+            ),
+        ] {
+            conn.execute(
+                "INSERT INTO session_message VALUES(?1,'root',?2,?3,?4,?5)",
+                rusqlite::params![id, kind, seq, 100 - seq, data],
+            )
+            .unwrap();
+        }
+        conn
+    }
+
+    #[test]
+    fn reads_current_opencode_v2_without_resurrecting_legacy_rows_or_losing_archive_protection() {
+        let temp = tempdir().unwrap();
+        let conn = opencode_v2_fixture(temp.path());
+        let path = temp.path().join("opencode.db");
+        let before = fs::read(&path).unwrap();
+        let wal_before = fs::read(temp.path().join("opencode.db-wal")).unwrap();
+        let rows = load_opencode_sessions_from_db(&path, &AliasIndex::default()).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert!(
+            !rows
+                .iter()
+                .any(|s| matches!(s.session_id.as_str(), "legacy-only" | "archived"))
+        );
+        let root = rows.iter().find(|s| s.session_id == "root").unwrap();
+        assert_eq!(root.preview, "Design the dashboard with a clear hierarchy");
+        assert_eq!(root.display_title, root.preview);
+        assert!(root.storage_bytes > 0);
+        assert!(root.storage_size_is_estimate);
+        assert!(!root.supports_delete);
+        let child = rows.iter().find(|s| s.session_id == "child").unwrap();
+        assert!(child.is_agent);
+        assert_eq!(child.root_session_id, "root");
+        assert!(!child.supports_delete);
+        let fork = rows.iter().find(|s| s.session_id == "fork").unwrap();
+        assert!(!fork.is_agent);
+        assert!(fork.supports_delete);
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(
+            fs::read(temp.path().join("opencode.db-wal")).unwrap(),
+            wal_before
+        );
+        let baseline = root.storage_bytes;
+        conn.execute(
+            "INSERT INTO session_part VALUES('assistant','root',0,'text',1,?1)",
+            [r#"{"type":"text","text":"An assistant payload"}"#],
+        )
+        .unwrap();
+        let mut aliases = AliasIndex::default();
+        aliases.set_alias(ProviderKind::Opencode, "root", "My v2 alias");
+        let rows = load_opencode_sessions_from_db(&path, &aliases).unwrap();
+        let root = rows.iter().find(|s| s.session_id == "root").unwrap();
+        assert_eq!(root.display_title, "My v2 alias");
+        assert_eq!(
+            root.storage_bytes,
+            baseline
+                + r#"{"type":"text","text":"An assistant payload"}"#.len() as u64
+                + "My v2 alias".len() as u64
+                - "Design the dashboard with a clear hierarchy".len() as u64
+        );
+    }
+
+    #[test]
+    fn handles_earlier_v2_without_parts_and_does_not_fall_back_to_stale_legacy_history() {
+        let temp = tempdir().unwrap();
+        let conn = opencode_v2_fixture(temp.path());
+        conn.execute_batch("DROP TABLE session_part").unwrap();
+        let path = temp.path().join("opencode.db");
+        assert_eq!(
+            load_opencode_sessions_from_db(&path, &AliasIndex::default())
+                .unwrap()
+                .len(),
+            3
+        );
+        conn.execute_batch("UPDATE session_v2 SET time_archived=1")
+            .unwrap();
+        assert!(
+            load_opencode_sessions_from_db(&path, &AliasIndex::default())
+                .unwrap()
+                .is_empty()
+        );
+        conn.execute_batch("DROP TABLE session_v2; CREATE TABLE session_v2(id TEXT)")
+            .unwrap();
+        let before = fs::read(&path).unwrap();
+        let error = load_opencode_sessions_from_db(&path, &AliasIndex::default())
+            .err()
+            .unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("unsupported OpenCode session_v2 schema")
+        );
+        assert_eq!(fs::read(path).unwrap(), before);
     }
 
     #[test]
