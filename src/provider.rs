@@ -41,6 +41,34 @@ impl ProviderKind {
         }
     }
 
+    pub fn short_code(self) -> &'static str {
+        match self {
+            Self::Codex => "CDX",
+            Self::Claude => "CLD",
+            Self::Opencode => "OPC",
+            Self::Antigravity => "AGY",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Codex => "Codex",
+            Self::Claude => "Claude",
+            Self::Opencode => "OpenCode",
+            Self::Antigravity => "Antigravity",
+        }
+    }
+
+    pub fn matches_token(self, token: &str) -> bool {
+        match token.trim().to_ascii_lowercase().as_str() {
+            "codex" | "csx" | "cdx" => self == Self::Codex,
+            "claude" | "clx" | "cld" => self == Self::Claude,
+            "opencode" | "opx" | "opc" => self == Self::Opencode,
+            "antigravity" | "agx" | "agy" | "ag" => self == Self::Antigravity,
+            _ => self.name().contains(&token.trim().to_ascii_lowercase()),
+        }
+    }
+
     pub fn launcher_name(self) -> &'static str {
         match self {
             Self::Codex => "csx",

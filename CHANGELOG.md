@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.7.0
+
+- Replace the default interactive picker with a native truecolor Rust TUI (`ratatui` + `crossterm`), removing the required `fzf` runtime dependency while retaining `--fzf` / `AGENT_SESSION_HUB_UI=fzf` and `--menu` as optional fallbacks
+- Make `sessionhub` a true unified cross-AI hub across Codex, Claude Code, OpenCode, and Antigravity CLI with color-coded provider pills, clickable/keyboard provider tabs (`Shift+Tab` / `Ctrl-P`), and cross-AI workspace/project/timeline views (`Ctrl-G`)
+- Upgrade default search to multi-token AND matching across titles, aliases, previews, projects, repos, branches, models, and providers (`p:`, `is:pinned`, `is:live`, `#num`), plus `Ctrl-W` / `.` current-directory filtering and `Ctrl-F` / `in:<term>` deep transcript grep (Antigravity FTS5, OpenCode SQLite, and Codex/Claude JSONL)
+- Add rich scrollable multi-turn conversation previews with model badges, turn/step counts, chat-vs-agent storage bars, and local `transcript.jsonl` title fallback for untitled Antigravity chats
+- Add favorite pinning (`Ctrl-B` / `pin` / `unpin`), live running status badges (`● LIVE`), inline zero-flicker agent tree and workspace expansion (`→` / `←` / `Ctrl-A`), sort switching (`Ctrl-S`: Recent / Largest / Agents), inline modals for rename, new chat (`Ctrl-N`), folder-only `cd` (`Ctrl-O`), quick copy (`Ctrl-Y`), Cross-AI Markdown handoff (`Ctrl-X`), Storage Cleanup & Recovery Dashboard (`Ctrl-K` / `F2`), and help (`F1` / `?`)
+- Add `sessionhub()` shell wrapper integration so launching the unified hub updates the parent shell directory, and support cross-provider resume/new/cd tokens seamlessly through existing `csx`/`clx`/`opx`/`agx` wrappers
+- Add native TUI PTY end-to-end tests (`scripts/test-native-tui.py`) alongside legacy `fzf 0.29` / `0.67` compatibility checks
+
 ## 0.6.4
 
 - Fix OpenCode browsing after workspace metadata no longer includes a `branch` column; use recorded branch metadata when available and current Git context otherwise

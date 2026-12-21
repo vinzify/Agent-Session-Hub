@@ -1,5 +1,6 @@
 use chrono::{DateTime, Duration, Local};
 use std::path::Path;
+use unicode_width::UnicodeWidthChar;
 
 pub fn compress_text(text: &str, max_length: usize) -> String {
     let clean = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -14,6 +15,76 @@ pub fn compress_text(text: &str, max_length: usize) -> String {
     }
     let prefix = clean.chars().take(max_length - 3).collect::<String>();
     format!("{prefix}...")
+}
+
+pub fn truncate_display_width(text: &str, max_width: usize) -> String {
+    let clean = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if clean.is_empty() || max_width == 0 {
+        return String::new();
+    }
+    let total_width: usize = clean.chars().map(|c| c.width().unwrap_or(0)).sum();
+    if total_width <= max_width {
+        return clean;
+    }
+    if max_width == 1 {
+        return "…".to_string();
+    }
+    let target = max_width - 1;
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in clean.chars() {
+        let w = ch.width().unwrap_or(0);
+        if used + w > target {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out.push('…');
+    out
+}
+
+pub fn shorten_home_path(path: &str) -> String {
+    if path.is_empty() {
+        return String::new();
+    }
+    if let Some(home) = dirs::home_dir() {
+        let home_str = home.to_string_lossy();
+        let home_trimmed = home_str.trim_end_matches(['/', '\\']);
+        if !home_trimmed.is_empty() {
+            if path == home_trimmed {
+                return "~".to_string();
+            }
+            if let Some(rest) = path.strip_prefix(home_trimmed)
+                && (rest.starts_with('/') || rest.starts_with('\\'))
+            {
+                return format!("~{rest}");
+            }
+        }
+    }
+    path.to_string()
+}
+
+pub fn format_compact_age(timestamp: DateTime<Local>) -> String {
+    let now = Local::now();
+    let delta = now - timestamp;
+
+    if delta < Duration::minutes(1) {
+        return format!("{}s", delta.num_seconds().max(1));
+    }
+    if delta < Duration::hours(1) {
+        return format!("{}m", delta.num_minutes());
+    }
+    if delta < Duration::days(1) {
+        return format!("{}h", delta.num_hours());
+    }
+    if delta < Duration::days(14) {
+        return format!("{}d", delta.num_days());
+    }
+    if timestamp.format("%Y").to_string() == now.format("%Y").to_string() {
+        return timestamp.format("%b %d").to_string();
+    }
+    timestamp.format("%y-%m").to_string()
 }
 
 pub fn project_name(project_path: &str) -> String {

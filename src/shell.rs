@@ -81,7 +81,7 @@ fn posix_function(name: &str, passthrough: &[&str]) -> String {
         r#"{name}() {{
   case "${{1-}}" in
 {passthrough_cases}
-    doctor|rename|reset|recovery|delete|cleanup|version|--version|-V|-v|check-update|update|help|--help|-h|install-shell|uninstall-shell|__*)
+    doctor|rename|reset|pin|unpin|recovery|delete|cleanup|version|--version|-V|-v|check-update|update|help|--help|-h|install-shell|uninstall-shell|__*)
       command {name} "$@"
       return $?
       ;;
@@ -110,7 +110,7 @@ fn fish_function(name: &str) -> String {
     switch "$first"
         case browse
             set argv $argv[2..-1]
-        case doctor rename reset recovery delete cleanup help --help -h install-shell uninstall-shell version --version -V -v check-update update '__*'
+        case doctor rename reset pin unpin recovery delete cleanup help --help -h install-shell uninstall-shell version --version -V -v check-update update '__*'
             command {name} $argv
             return $status
     end
@@ -139,7 +139,7 @@ fn powershell_function(name: &str, provider: &str, exe: &str) -> String {
         $commandName = if ($args.Count -gt 0) {{ [string]$args[0] }} else {{ '' }}
     }}
 
-    if ($commandName -in @('doctor', 'rename', 'reset', 'recovery', 'delete', 'cleanup', 'version', '--version', '-V', '-v', 'check-update', 'update', 'help', '--help', '-h', 'install-shell', 'uninstall-shell') -or $commandName.StartsWith('__')) {{
+    if ($commandName -in @('doctor', 'rename', 'reset', 'pin', 'unpin', 'recovery', 'delete', 'cleanup', 'version', '--version', '-V', '-v', 'check-update', 'update', 'help', '--help', '-h', 'install-shell', 'uninstall-shell') -or $commandName.StartsWith('__')) {{
         & '{exe}' --provider {provider} @args
         return
     }}
@@ -178,6 +178,8 @@ if /I \"%ASH_COMMAND%\"==\"check-update\" goto passthrough\r\n\
 if /I \"%ASH_COMMAND%\"==\"update\" goto passthrough\r\n\
 if /I \"%ASH_COMMAND%\"==\"rename\" goto passthrough\r\n\
 if /I \"%ASH_COMMAND%\"==\"reset\" goto passthrough\r\n\
+if /I \"%ASH_COMMAND%\"==\"pin\" goto passthrough\r\n\
+if /I \"%ASH_COMMAND%\"==\"unpin\" goto passthrough\r\n\
 if /I \"%ASH_COMMAND%\"==\"delete\" goto passthrough\r\n\
 if /I \"%ASH_COMMAND%\"==\"cleanup\" goto passthrough\r\n\
 if /I \"%ASH_COMMAND%\"==\"recovery\" goto passthrough\r\n\
@@ -238,6 +240,58 @@ pub fn install_cmd_launchers(exe_path: &Path) -> Result<PathBuf> {
     Ok(launcher_root)
 }
 
+fn posix_sessionhub_function() -> String {
+    r#"sessionhub() {
+  case "${1-}" in
+    codex|csx|claude|clx|opencode|opx|antigravity|agx|providers|doctor|version|--version|-V|-v|check-update|update|help|--help|-h|install-shell|uninstall-shell|--menu|--fzf|--provider|__*)
+      command sessionhub "$@"
+      return $?
+      ;;
+    browse)
+      shift
+      ;;
+  esac
+
+  local _ash_result
+  _ash_result="$(command sessionhub __select "$@")" || return $?
+  [ -z "$_ash_result" ] && return 0
+
+  local _ash_project="${_ash_result%%	*}"
+  local _ash_session="${_ash_result#*	}"
+
+  if [ -n "$_ash_project" ]; then
+    cd -- "$_ash_project" || return $?
+  fi
+
+  command sessionhub --resume "$_ash_session" --project-path "$PWD"
+}"#.to_string()
+}
+
+fn fish_sessionhub_function() -> String {
+    r#"function sessionhub
+    set first $argv[1]
+    switch "$first"
+        case browse
+            set argv $argv[2..-1]
+        case codex csx claude clx opencode opx antigravity agx providers doctor version --version -V -v check-update update help --help -h install-shell uninstall-shell --menu --fzf --provider '__*'
+            command sessionhub $argv
+            return $status
+    end
+
+    set ash_result (command sessionhub __select $argv)
+    if test -z "$ash_result"
+        return 0
+    end
+
+    set ash_parts (string split \t -- "$ash_result")
+    if test -n "$ash_parts[1]"
+        cd -- "$ash_parts[1]"; or return $status
+    end
+
+    command sessionhub --resume "$ash_parts[2]" --project-path "$PWD"
+end"#.to_string()
+}
+
 pub fn install_posix_shell_integration(shell_name: Option<&str>) -> Result<ShellInstallResult> {
     let launcher_root = launcher_root();
     fs::create_dir_all(&launcher_root)
@@ -246,8 +300,9 @@ pub fn install_posix_shell_integration(shell_name: Option<&str>) -> Result<Shell
 
     let block = if profile_path.ends_with("config.fish") || shell_name == Some("fish") {
         format!(
-            "{MARKER_START}\nset -gx PATH \"{}\" $PATH\n{}\n{}\n{}\n{}\n{MARKER_END}",
+            "{MARKER_START}\nset -gx PATH \"{}\" $PATH\n{}\n{}\n{}\n{}\n{}\n{MARKER_END}",
             launcher_root.display(),
+            fish_sessionhub_function(),
             fish_function("csx"),
             fish_function("clx"),
             fish_function("opx"),
@@ -255,8 +310,9 @@ pub fn install_posix_shell_integration(shell_name: Option<&str>) -> Result<Shell
         )
     } else {
         format!(
-            "{MARKER_START}\nexport PATH='{}':$PATH\n{}\n{}\n{}\n{}\n{MARKER_END}",
+            "{MARKER_START}\nexport PATH='{}':$PATH\n{}\n{}\n{}\n{}\n{}\n{MARKER_END}",
             escape_sh_single_quotes(&launcher_root.to_string_lossy()),
+            posix_sessionhub_function(),
             posix_function("csx", &["browse"]),
             posix_function("clx", &["browse"]),
             posix_function("opx", &["browse"]),
@@ -276,6 +332,33 @@ pub fn uninstall_posix_shell_integration() -> Result<PathBuf> {
     Ok(profile_path)
 }
 
+fn powershell_sessionhub_function(exe: &str) -> String {
+    format!(
+        r#"function sessionhub {{
+    $commandName = if ($args.Count -gt 0) {{ [string]$args[0] }} else {{ '' }}
+    if ($commandName -eq 'browse') {{
+        $args = @($args | Select-Object -Skip 1)
+        $commandName = if ($args.Count -gt 0) {{ [string]$args[0] }} else {{ '' }}
+    }}
+
+    if ($commandName -in @('codex', 'csx', 'claude', 'clx', 'opencode', 'opx', 'antigravity', 'agx', 'providers', 'doctor', 'version', '--version', '-V', '-v', 'check-update', 'update', 'help', '--help', '-h', 'install-shell', 'uninstall-shell', '--menu', '--fzf', '--provider') -or $commandName.StartsWith('__')) {{
+        & '{exe}' @args
+        return
+    }}
+
+    $result = & '{exe}' __select @args
+    if (-not $result) {{ return }}
+    $parts = $result -split "`t", 2
+    if ($parts.Length -ge 1 -and -not [string]::IsNullOrWhiteSpace($parts[0])) {{
+        Set-Location -LiteralPath $parts[0] -ErrorAction Stop
+    }}
+    if ($parts.Length -ge 2 -and -not [string]::IsNullOrWhiteSpace($parts[1])) {{
+        & '{exe}' --resume $parts[1] --project-path $PWD.ProviderPath
+    }}
+}}"#
+    )
+}
+
 pub fn powershell_profile_block(exe_path: &Path) -> String {
     let exe = exe_path.display().to_string();
     let launcher_root = exe_path
@@ -293,7 +376,9 @@ if (($env:Path -split ';') -notcontains '{launcher_root}') {{
 {}
 {}
 {}
+{}
 {MARKER_END}"#,
+        powershell_sessionhub_function(&exe),
         powershell_function("csx", "codex", &exe),
         powershell_function("clx", "claude", &exe),
         powershell_function("opx", "opencode", &exe),

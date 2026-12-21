@@ -10,7 +10,10 @@ use std::path::Path;
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionAlias {
+    #[serde(default)]
     pub alias: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -125,24 +128,80 @@ impl AliasIndex {
             .unwrap_or_default()
     }
 
+    pub fn is_pinned(&self, provider: ProviderKind, session_id: &str) -> bool {
+        self.providers
+            .get(provider.name())
+            .and_then(|bucket| bucket.sessions.get(session_id))
+            .is_some_and(|entry| entry.pinned)
+    }
+
     pub fn set_alias(&mut self, provider: ProviderKind, session_id: &str, alias: &str) {
         let bucket = self
             .providers
             .entry(provider.name().to_string())
             .or_default();
-        if alias.trim().is_empty() {
+        let trimmed = alias.trim();
+        let was_pinned = bucket
+            .sessions
+            .get(session_id)
+            .is_some_and(|entry| entry.pinned);
+        if trimmed.is_empty() && !was_pinned {
             bucket.sessions.remove(session_id);
         } else {
             bucket.sessions.insert(
                 session_id.to_string(),
                 SessionAlias {
-                    alias: alias.trim().to_string(),
+                    alias: trimmed.to_string(),
+                    pinned: was_pinned,
                 },
             );
         }
     }
 
+    pub fn set_pinned(&mut self, provider: ProviderKind, session_id: &str, pinned: bool) {
+        let bucket = self
+            .providers
+            .entry(provider.name().to_string())
+            .or_default();
+        let existing_alias = bucket
+            .sessions
+            .get(session_id)
+            .map(|entry| entry.alias.clone())
+            .unwrap_or_default();
+        if !pinned && existing_alias.trim().is_empty() {
+            bucket.sessions.remove(session_id);
+        } else {
+            bucket.sessions.insert(
+                session_id.to_string(),
+                SessionAlias {
+                    alias: existing_alias,
+                    pinned,
+                },
+            );
+        }
+    }
+
+    pub fn toggle_pinned(&mut self, provider: ProviderKind, session_id: &str) -> bool {
+        let next = !self.is_pinned(provider, session_id);
+        self.set_pinned(provider, session_id, next);
+        next
+    }
+
     pub fn remove_alias(&mut self, provider: ProviderKind, session_id: &str) {
+        let bucket = self
+            .providers
+            .entry(provider.name().to_string())
+            .or_default();
+        if let Some(entry) = bucket.sessions.get_mut(session_id) {
+            if entry.pinned {
+                entry.alias.clear();
+            } else {
+                bucket.sessions.remove(session_id);
+            }
+        }
+    }
+
+    pub fn remove_entry(&mut self, provider: ProviderKind, session_id: &str) {
         let bucket = self
             .providers
             .entry(provider.name().to_string())
@@ -238,5 +297,25 @@ mod tests {
             "existing data"
         );
         assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn pinning_persists_independently_of_aliases() {
+        let temp = tempfile::tempdir().unwrap();
+        let primary = temp.path().join("index.json");
+        let mut index = AliasIndex::default().normalized(ProviderKind::Codex);
+        assert!(index.toggle_pinned(ProviderKind::Codex, "chat-1"));
+        index.save_to(&primary).unwrap();
+        let mut loaded =
+            AliasIndex::load_from(ProviderKind::Codex, &primary, &temp.path().join("missing"))
+                .unwrap();
+        assert!(loaded.is_pinned(ProviderKind::Codex, "chat-1"));
+        assert!(loaded.get_alias(ProviderKind::Codex, "chat-1").is_empty());
+        loaded.set_alias(ProviderKind::Codex, "chat-1", "Main chat");
+        assert!(loaded.is_pinned(ProviderKind::Codex, "chat-1"));
+        loaded.remove_alias(ProviderKind::Codex, "chat-1");
+        assert!(loaded.is_pinned(ProviderKind::Codex, "chat-1"));
+        assert!(!loaded.toggle_pinned(ProviderKind::Codex, "chat-1"));
+        assert!(!loaded.is_pinned(ProviderKind::Codex, "chat-1"));
     }
 }

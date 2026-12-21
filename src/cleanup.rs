@@ -394,6 +394,10 @@ mod tests {
             agent_depth: 0,
             agent_path: String::new(),
             agent_nickname: String::new(),
+            pinned: false,
+            is_active: false,
+            model: String::new(),
+            turn_count: 0,
         }
     }
 

@@ -21,6 +21,8 @@ pub struct Conversation {
     pub depth: usize,
     pub agent_name: String,
     pub active: bool,
+    pub step_count: usize,
+    pub model: String,
 }
 
 pub fn table_columns(connection: &Connection, table: &str) -> Result<Vec<String>> {
@@ -82,6 +84,110 @@ fn file_size(path: &Path) -> Result<u64> {
     }
 }
 
+pub fn strip_user_request_tags(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(start) = trimmed.find("<USER_REQUEST>") {
+        let after = &trimmed[start + "<USER_REQUEST>".len()..];
+        let body = match after.find("</USER_REQUEST>") {
+            Some(end) => &after[..end],
+            None => after,
+        };
+        return body.trim().to_string();
+    }
+    trimmed.to_string()
+}
+
+fn transcript_fallback(root: &Path, id: &str) -> (String, String) {
+    let path = root
+        .join("brain")
+        .join(id)
+        .join(".system_generated")
+        .join("logs")
+        .join("transcript.jsonl");
+    let Ok(file) = fs::File::open(&path) else {
+        return (String::new(), String::new());
+    };
+    use std::io::{BufRead, BufReader, Read};
+    let reader = BufReader::new(file.take(128 * 1024));
+    let mut preview = String::new();
+    let mut model = String::new();
+    for line in reader.lines().take(80) {
+        let Ok(line) = line else {
+            break;
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(entry) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        let kind = entry.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        if preview.is_empty() && kind == "USER_INPUT" {
+            if let Some(content) = entry.get("content").and_then(|v| v.as_str()) {
+                let cleaned = strip_user_request_tags(content);
+                if !cleaned.is_empty() {
+                    preview = cleaned;
+                }
+            }
+        }
+        if model.is_empty() && kind == "PLANNER_RESPONSE" {
+            if let Some(m) = entry.get("model").and_then(|v| v.as_str()) {
+                if !m.trim().is_empty() {
+                    model = m.trim().to_string();
+                }
+            }
+        }
+        if !preview.is_empty() && !model.is_empty() {
+            break;
+        }
+    }
+    (preview, model)
+}
+
+pub fn search_fts(root: &Path, needle: &str) -> std::collections::HashMap<String, String> {
+    let mut matches = std::collections::HashMap::new();
+    let trimmed = needle.trim();
+    if trimmed.is_empty() {
+        return matches;
+    }
+    let index = root.join("conversation_summaries.db");
+    let Ok(conn) = Connection::open_with_flags(&index, OpenFlags::SQLITE_OPEN_READ_ONLY) else {
+        return matches;
+    };
+    let _ = conn.busy_timeout(Duration::from_millis(150));
+    let Ok(cols) = table_columns(&conn, "conversations_fts") else {
+        return matches;
+    };
+    if cols.is_empty() {
+        return matches;
+    }
+    let fts_query = format!("\"{}\"", trimmed.replace('"', "\"\""));
+    let body_expr =
+        if cols.iter().any(|c| c == "user_body") && cols.iter().any(|c| c == "agent_body") {
+            "coalesce(nullif(user_body,''), agent_body)"
+        } else if cols.iter().any(|c| c == "body") {
+            "body"
+        } else {
+            "title"
+        };
+    let sql = format!(
+        "SELECT conversation_id, {body_expr} FROM conversations_fts WHERE conversations_fts MATCH ?1 LIMIT 200"
+    );
+    if let Ok(mut stmt) = conn.prepare(&sql) {
+        if let Ok(rows) = stmt.query_map([&fts_query], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+            ))
+        }) {
+            for row in rows.flatten() {
+                matches.entry(row.0).or_insert(row.1);
+            }
+        }
+    }
+    matches
+}
+
 pub fn load(root: &Path) -> Result<Vec<Conversation>> {
     let index = root.join("conversation_summaries.db");
     if !index.try_exists()? {
@@ -99,10 +205,15 @@ pub fn load(root: &Path) -> Result<Vec<Conversation>> {
             default.to_string()
         }
     };
-    let sql=format!(
+    let sql = format!(
         "SELECT conversation_id, title, preview, last_modified_time, workspace_uris
-         , {}, {}, {}, {} FROM conversation_summaries ORDER BY last_modified_time DESC, conversation_id",
-         extra("parent_conversation_id","''"),extra("nesting_depth","0"),extra("agent_name","''"),extra("not_fully_idle","0"));
+         , {}, {}, {}, {}, {} FROM conversation_summaries ORDER BY last_modified_time DESC, conversation_id",
+        extra("parent_conversation_id", "''"),
+        extra("nesting_depth", "0"),
+        extra("agent_name", "''"),
+        extra("not_fully_idle", "0"),
+        extra("step_count", "0")
+    );
     let mut statement = connection.prepare(&sql).context("unsupported Antigravity CLI index schema; expected a local conversation_summaries SQLite index")?;
     let rows = statement.query_map([], |row| {
         Ok((
@@ -120,11 +231,23 @@ pub fn load(root: &Path) -> Result<Vec<Conversation>> {
             row.get::<_, i64>(6)?,
             row.get::<_, String>(7)?,
             row.get::<_, bool>(8)?,
+            row.get::<_, i64>(9)?,
         ))
     })?;
     let mut conversations = Vec::new();
     for row in rows {
-        let (id, title, preview, modified, workspaces, parent, depth, agent_name, active) = row?;
+        let (
+            id,
+            title,
+            mut preview,
+            modified,
+            workspaces,
+            parent,
+            depth,
+            agent_name,
+            active,
+            step_count,
+        ) = row?;
         if !valid_id(&id) {
             continue;
         }
@@ -147,6 +270,14 @@ pub fn load(root: &Path) -> Result<Vec<Conversation>> {
         else {
             continue;
         };
+        let mut model = String::new();
+        if title.trim().is_empty() && preview.trim().is_empty() {
+            let (fb_preview, fb_model) = transcript_fallback(root, &id);
+            if !fb_preview.is_empty() {
+                preview = fb_preview;
+            }
+            model = fb_model;
+        }
         let updated = parse_time(&modified).unwrap_or_else(|| {
             DateTime::<Utc>::from(metadata.modified().unwrap_or(std::time::UNIX_EPOCH))
                 .with_timezone(&Local)
@@ -167,6 +298,8 @@ pub fn load(root: &Path) -> Result<Vec<Conversation>> {
             depth: usize::try_from(depth).unwrap_or(0),
             agent_name,
             active,
+            step_count: usize::try_from(step_count).unwrap_or(0),
+            model,
         });
     }
     conversations.sort_by(|a, b| b.updated.cmp(&a.updated).then_with(|| a.id.cmp(&b.id)));

@@ -1,8 +1,8 @@
 [package]
 name = "agent-session-hub"
-version = "0.6.4"
+version = "0.7.0"
 edition = "2024"
-description = "fzf-powered session browser for Codex CLI, Claude Code, OpenCode, and Antigravity CLI"
+description = "Unified native terminal hub for Codex CLI, Claude Code, OpenCode, and Antigravity CLI"
 license = "MIT"
 
 [[bin]]
@@ -24,6 +24,9 @@ semver = "1.0"
 sha2 = "0.10"
 flate2 = "1.1"
 tar = "0.4"
+ratatui = "0.29"
+crossterm = "0.28"
+unicode-width = "0.2"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

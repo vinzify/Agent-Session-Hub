@@ -104,10 +104,12 @@ fn generic_providers() {
 }
 
 fn generic_usage() -> Result<()> {
-    println!("sessionhub");
+    println!("sessionhub [query | .]          # Unified cross-AI TUI hub (all providers)");
+    println!("sessionhub --menu               # Classic numbered provider menu");
+    println!("sessionhub --fzf <provider>     # Legacy fzf picker");
     println!("sessionhub providers");
-    println!("sessionhub <codex|claude|opencode|antigravity> [query]");
-    println!("sessionhub <csx|clx|opx|agx> [query]");
+    println!("sessionhub <codex|claude|opencode|antigravity> [query | .]");
+    println!("sessionhub <csx|clx|opx|agx> [query | .]");
     println!("sessionhub install-shell");
     println!("sessionhub uninstall-shell");
     println!("sessionhub version | --version | -V | -v");
@@ -122,12 +124,31 @@ fn generic_usage() -> Result<()> {
     Ok(())
 }
 
+fn strip_fzf_flag(args: &[String]) -> (bool, Vec<String>) {
+    let mut force_fzf = false;
+    let mut rest = Vec::with_capacity(args.len());
+    for arg in args {
+        if arg == "--fzf" {
+            force_fzf = true;
+        } else {
+            rest.push(arg.clone());
+        }
+    }
+    (force_fzf, rest)
+}
+
 fn generic_dispatch(args: &[String]) -> Result<()> {
+    let (force_fzf, cleaned) = strip_fzf_flag(args);
+    let args = cleaned.as_slice();
+
     if args.is_empty() {
+        if !force_fzf && crate::tui::can_run_native_tui() {
+            return browse_unified_command("", false);
+        }
         let Some(provider) = prompt_for_provider()? else {
             return Ok(());
         };
-        return dispatch(provider, &[]);
+        return dispatch(provider, &[], force_fzf);
     }
 
     if args.first().map(|value| value.as_str()) == Some("--provider") {
@@ -136,10 +157,29 @@ fn generic_dispatch(args: &[String]) -> Result<()> {
         }
         let provider = ProviderKind::parse(&args[1])
             .ok_or_else(|| anyhow!("unsupported provider: {}", args[1]))?;
-        return dispatch(provider, &args[2..]);
+        return dispatch(provider, &args[2..], force_fzf);
     }
 
     match args[0].as_str() {
+        "--menu" => {
+            let Some(provider) = prompt_for_provider()? else {
+                return Ok(());
+            };
+            return dispatch(provider, &args[1..], force_fzf);
+        }
+        "__select" => return hidden_select_unified(&args[1..]),
+        "--resume" => {
+            if args.len() < 2 {
+                return Err(anyhow!("--resume requires a session token"));
+            }
+            let session_id = &args[1];
+            let project = match &args[2..] {
+                [] => None,
+                [flag, path] if flag == "--project-path" => Some(path.as_str()),
+                _ => return Err(anyhow!("use --resume <id> [--project-path <path>]")),
+            };
+            return resume_provider(ProviderKind::Codex, session_id, project);
+        }
         "help" | "--help" | "-h" => generic_usage(),
         "providers" => {
             generic_providers();
@@ -155,17 +195,29 @@ fn generic_dispatch(args: &[String]) -> Result<()> {
         }
         "install-shell" => install_shell_command(ProviderKind::Codex),
         "uninstall-shell" => uninstall_shell_command(ProviderKind::Codex),
-        _ => {
-            let explicit = generic_provider_from_arg(&args[0]);
-            let provider = match explicit {
-                Some(provider) => Some(provider),
-                None => prompt_for_provider()?,
-            };
-            let Some(provider) = provider else {
+        "browse" => {
+            if !force_fzf && crate::tui::can_run_native_tui() {
+                let q = args[1..].join(" ");
+                return browse_unified_command(&q, q.trim() == ".");
+            }
+            let Some(provider) = prompt_for_provider()? else {
                 return Ok(());
             };
-            let provider_args = if explicit.is_some() { &args[1..] } else { args };
-            dispatch(provider, provider_args)
+            dispatch(provider, &args[1..], force_fzf)
+        }
+        _ => {
+            let explicit = generic_provider_from_arg(&args[0]);
+            if let Some(provider) = explicit {
+                return dispatch(provider, &args[1..], force_fzf);
+            }
+            if !force_fzf && crate::tui::can_run_native_tui() {
+                let q = args.join(" ");
+                return browse_unified_command(&q, q.trim() == ".");
+            }
+            let Some(provider) = prompt_for_provider()? else {
+                return Ok(());
+            };
+            dispatch(provider, args, force_fzf)
         }
     }
 }
@@ -176,7 +228,7 @@ pub fn run() -> Result<()> {
         .first()
         .cloned()
         .unwrap_or_else(|| "agent-session-hub".to_string());
-    let mut args = argv.into_iter().skip(1).collect::<Vec<_>>();
+    let args = argv.into_iter().skip(1).collect::<Vec<_>>();
 
     crate::update::migrate_on_start(&args);
     if let Some(result) = crate::update::dispatch(&args) {
@@ -187,6 +239,7 @@ pub fn run() -> Result<()> {
         return generic_dispatch(&args);
     }
 
+    let (force_fzf, mut args) = strip_fzf_flag(&args);
     let inferred_provider = ProviderKind::alias_from_argv0(&argv0);
     let mut provider = inferred_provider;
     if args.first().map(|value| value.as_str()) == Some("--provider") {
@@ -198,24 +251,26 @@ pub fn run() -> Result<()> {
         args.drain(0..2);
     }
 
-    dispatch(provider, &args)
+    dispatch(provider, &args, force_fzf)
 }
 
-fn dispatch(provider: ProviderKind, args: &[String]) -> Result<()> {
+fn dispatch(provider: ProviderKind, args: &[String], force_fzf: bool) -> Result<()> {
     if let Some(result) = crate::update::dispatch(args) {
         return result;
     }
     if args.is_empty() {
-        return browse_command(provider, "");
+        return browse_command(provider, "", force_fzf);
     }
 
     match args[0].as_str() {
         "__preview" => hidden_preview(provider, &args[1..]),
         "__query" => hidden_query(provider, &args[1..]),
-        "__select" => hidden_select(provider, &args[1..]),
-        "browse" => browse_command(provider, &args[1..].join(" ")),
+        "__select" => hidden_select(provider, &args[1..], force_fzf),
+        "browse" => browse_command(provider, &args[1..].join(" "), force_fzf),
         "rename" => rename_command(provider, &args[1..]),
         "reset" => reset_command(provider, &args[1..]),
+        "pin" => pin_command(provider, &args[1..], true),
+        "unpin" => pin_command(provider, &args[1..], false),
         "delete" => delete_command(provider, &args[1..]),
         "cleanup" => cleanup_command(provider, &args[1..]),
         "recovery" => recovery_command(provider, &args[1..]),
@@ -235,7 +290,7 @@ fn dispatch(provider: ProviderKind, args: &[String]) -> Result<()> {
             };
             resume_provider(provider, session_id, project)
         }
-        _ => browse_command(provider, &args.join(" ")),
+        _ => browse_command(provider, &args.join(" "), force_fzf),
     }
 }
 
@@ -288,8 +343,43 @@ fn delete_session(
             }
         }
     }
-    index.remove_alias(provider, &session.session_id);
+    index.remove_entry(provider, &session.session_id);
     Ok(())
+}
+
+pub(crate) fn execute_tui_delete(
+    provider: ProviderKind,
+    targets: &[crate::session::SessionRecord],
+) -> Result<usize> {
+    if targets.is_empty() {
+        return Ok(0);
+    }
+    let mut index = AliasIndex::load(provider)?;
+    let mut final_targets = targets.to_vec();
+    if provider == ProviderKind::Antigravity {
+        let Some(prepared) = prepare_antigravity_delete(&final_targets, false, false)? else {
+            return Ok(0);
+        };
+        final_targets = prepared;
+    }
+    let count = final_targets.len();
+    delete_batch(provider, &final_targets, &mut index)?;
+    index.save(provider)?;
+    Ok(count)
+}
+
+pub(crate) fn execute_tui_cleanup(
+    provider: ProviderKind,
+    targets: &[crate::session::SessionRecord],
+) -> Result<usize> {
+    if targets.is_empty() {
+        return Ok(0);
+    }
+    let mut index = AliasIndex::load(provider)?;
+    let count = targets.len();
+    delete_batch(provider, targets, &mut index)?;
+    index.save(provider)?;
+    Ok(count)
 }
 
 fn interactive_delete(
@@ -448,7 +538,7 @@ fn delete_batch(
     };
     if let Some(id) = backup {
         for session in targets {
-            index.remove_alias(provider, &session.session_id);
+            index.remove_entry(provider, &session.session_id);
         }
         eprintln!(
             "Local CLI history removed. Recovery backup: {id}\nRestore: sessionhub {} recovery restore {id}\nBackup still uses disk space; purge it explicitly when no longer needed.",
@@ -701,8 +791,63 @@ fn is_single_workspace_selection(selected_ids: &[String]) -> bool {
             .is_some_and(|value| value.starts_with("W:"))
 }
 
-fn browse_command(provider: ProviderKind, query: &str) -> Result<()> {
+fn browse_unified_command(query: &str, cwd_filter: bool) -> Result<()> {
     let notice = crate::update::Notice::start();
+    let banner = notice.banner_label();
+    let outcome = crate::tui::run_tui(
+        crate::tui::TuiOptions {
+            initial_provider: None,
+            initial_query: query.to_string(),
+            cwd_filter,
+        },
+        banner,
+    )?;
+    drop(notice);
+    execute_tui_outcome(outcome)
+}
+
+fn execute_tui_outcome(outcome: crate::tui::TuiOutcome) -> Result<()> {
+    match outcome {
+        crate::tui::TuiOutcome::Cancelled => Ok(()),
+        crate::tui::TuiOutcome::Resume { session, .. } => resume_session(&session),
+        crate::tui::TuiOutcome::NewChat {
+            provider,
+            project_path,
+        } => launch_new_session(
+            provider,
+            (!project_path.is_empty()).then_some(project_path.as_str()),
+        ),
+        crate::tui::TuiOutcome::OpenDir { project_path } => {
+            eprintln!("Workspace: {project_path}");
+            eprintln!(
+                "Tip: run `sessionhub install-shell` so `sessionhub` cds your shell directly."
+            );
+            Ok(())
+        }
+    }
+}
+
+fn browse_command(provider: ProviderKind, query: &str, force_fzf: bool) -> Result<()> {
+    let notice = crate::update::Notice::start();
+    if !force_fzf && crate::tui::can_run_native_tui() {
+        let banner = notice.banner_label();
+        let trimmed = query.trim();
+        let outcome = crate::tui::run_tui(
+            crate::tui::TuiOptions {
+                initial_provider: Some(provider),
+                initial_query: if trimmed == "." {
+                    String::new()
+                } else {
+                    query.to_string()
+                },
+                cwd_filter: trimmed == ".",
+            },
+            banner,
+        )?;
+        drop(notice);
+        return execute_tui_outcome(outcome);
+    }
+
     ensure_fzf()?;
     let exe = current_exe()?;
     let query = query.to_string();
@@ -749,6 +894,29 @@ fn browse_command(provider: ProviderKind, query: &str) -> Result<()> {
             _ => return Err(anyhow!("Unsupported browser action: {}", result.action)),
         }
     }
+}
+
+fn pin_command(provider: ProviderKind, args: &[String], pinned: bool) -> Result<()> {
+    if args.is_empty() {
+        return Err(anyhow!(
+            "{} requires a session id.",
+            if pinned { "pin" } else { "unpin" }
+        ));
+    }
+    let session_id = &args[0];
+    let (_index, sessions) = load_index_and_sessions(provider)?;
+    let display = display_sessions(&sessions);
+    let session = find_session(&display, session_id, Some(provider))
+        .ok_or_else(|| anyhow!("Session not found: {session_id}"))?;
+    let mut index = AliasIndex::load(provider)?;
+    index.set_pinned(provider, &session.session.session_id, pinned);
+    index.save(provider)?;
+    println!(
+        "{} {}",
+        if pinned { "Pinned" } else { "Unpinned" },
+        session.session.session_id
+    );
+    Ok(())
 }
 
 fn rename_command(provider: ProviderKind, args: &[String]) -> Result<()> {
@@ -1238,11 +1406,70 @@ fn hidden_query(provider: ProviderKind, args: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn hidden_select(provider: ProviderKind, args: &[String]) -> Result<()> {
+fn emit_select_outcome(default_provider: Option<ProviderKind>, outcome: crate::tui::TuiOutcome) {
+    match outcome {
+        crate::tui::TuiOutcome::Cancelled => {}
+        crate::tui::TuiOutcome::Resume { provider, session } => {
+            if default_provider == Some(provider) {
+                println!("{}\t{}", session.project_path, session.session_id);
+            } else {
+                println!(
+                    "{}\t__ash_resume__:{}:{}",
+                    session.project_path,
+                    provider.name(),
+                    session.session_id
+                );
+            }
+        }
+        crate::tui::TuiOutcome::NewChat {
+            provider,
+            project_path,
+        } => {
+            println!("{}\t__ash_new__:{}", project_path, provider.name());
+        }
+        crate::tui::TuiOutcome::OpenDir { project_path } => {
+            println!("{}\t__ash_cd__", project_path);
+        }
+    }
+}
+
+fn hidden_select_unified(args: &[String]) -> Result<()> {
     let _notice = crate::update::Notice::start();
+    let banner = _notice.banner_label();
+    let query = args.join(" ");
+    let cwd_filter = query.trim() == ".";
+    let outcome = crate::tui::run_tui(
+        crate::tui::TuiOptions {
+            initial_provider: None,
+            initial_query: if cwd_filter { String::new() } else { query },
+            cwd_filter,
+        },
+        banner,
+    )?;
+    emit_select_outcome(None, outcome);
+    Ok(())
+}
+
+fn hidden_select(provider: ProviderKind, args: &[String], force_fzf: bool) -> Result<()> {
+    let _notice = crate::update::Notice::start();
+    let query = args.join(" ");
+    if !force_fzf && crate::tui::can_run_native_tui() {
+        let banner = _notice.banner_label();
+        let cwd_filter = query.trim() == ".";
+        let outcome = crate::tui::run_tui(
+            crate::tui::TuiOptions {
+                initial_provider: Some(provider),
+                initial_query: if cwd_filter { String::new() } else { query },
+                cwd_filter,
+            },
+            banner,
+        )?;
+        emit_select_outcome(Some(provider), outcome);
+        return Ok(());
+    }
+
     ensure_fzf()?;
     let exe = current_exe()?;
-    let query = args.join(" ");
     let mut expanded_roots = BTreeSet::new();
 
     loop {
@@ -1297,6 +1524,46 @@ fn hidden_select(provider: ProviderKind, args: &[String]) -> Result<()> {
     }
 }
 
+fn launch_new_session(provider: ProviderKind, project_path: Option<&str>) -> Result<()> {
+    let provider_binary = which::which(provider.binary_name())
+        .with_context(|| format!("{} was not found in PATH.", provider.binary_name()))?;
+    let workspace = crate::terminal::Workspace::enter(project_path)?;
+    let mut command = Command::new(&provider_binary);
+    command
+        .current_dir(workspace.path())
+        .env("PWD", workspace.path());
+    match provider {
+        ProviderKind::Codex => {
+            if project_path.is_some_and(|p| !p.trim().is_empty()) {
+                command.arg("--cd").arg(workspace.path());
+            }
+            let status = command.status().context("run codex")?;
+            if !status.success() {
+                return Err(anyhow!("codex exited with {status}"));
+            }
+        }
+        ProviderKind::Claude => {
+            let status = command.status().context("run claude")?;
+            if !status.success() {
+                return Err(anyhow!("claude exited with {status}"));
+            }
+        }
+        ProviderKind::Opencode => {
+            let status = command.status().context("run opencode")?;
+            if !status.success() {
+                return Err(anyhow!("opencode exited with {status}"));
+            }
+        }
+        ProviderKind::Antigravity => {
+            eprintln!(
+                "Antigravity: Ctrl+C interrupts a turn; Ctrl+D with an empty prompt exits the CLI."
+            );
+            crate::provider_process::run_antigravity(&mut command)?;
+        }
+    }
+    Ok(())
+}
+
 fn resume_session(session: &crate::session::SessionRecord) -> Result<()> {
     anyhow::ensure!(
         !(session.provider == ProviderKind::Claude && session.is_agent),
@@ -1318,6 +1585,22 @@ fn resume_provider(
     session_id: &str,
     project_path: Option<&str>,
 ) -> Result<()> {
+    if session_id == "__ash_cd__" {
+        return Ok(());
+    }
+    if let Some(target_prov) = session_id.strip_prefix("__ash_new__:") {
+        let resolved = ProviderKind::parse(target_prov)
+            .ok_or_else(|| anyhow!("unsupported provider: {target_prov}"))?;
+        return launch_new_session(resolved, project_path);
+    }
+    if let Some(rest) = session_id.strip_prefix("__ash_resume__:") {
+        let (target_prov, real_id) = rest
+            .split_once(':')
+            .ok_or_else(|| anyhow!("invalid cross-provider resume token"))?;
+        let resolved = ProviderKind::parse(target_prov)
+            .ok_or_else(|| anyhow!("unsupported provider: {target_prov}"))?;
+        return resume_provider(resolved, real_id, project_path);
+    }
     if provider == ProviderKind::Antigravity {
         anyhow::ensure!(
             crate::antigravity::valid_id(session_id),
@@ -1476,6 +1759,7 @@ fn usage(provider: ProviderKind) -> Result<()> {
         provider.launcher_name()
     );
     println!("{} reset <session-id>", provider.launcher_name());
+    println!("{} pin | unpin <session-id>", provider.launcher_name());
     if provider.supports_delete() {
         println!(
             "{} delete <session-id...> [--dry-run] [--yes]",

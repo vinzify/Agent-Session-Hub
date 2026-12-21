@@ -52,6 +52,10 @@ pub struct SessionRecord {
     pub agent_depth: usize,
     pub agent_path: String,
     pub agent_nickname: String,
+    pub pinned: bool,
+    pub is_active: bool,
+    pub model: String,
+    pub turn_count: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -76,6 +80,10 @@ pub(crate) struct SessionMetadata {
     codex_lineage: Option<Value>,
     #[serde(default)]
     claude_lineage: Option<Value>,
+    #[serde(default)]
+    model: String,
+    #[serde(default)]
+    turn_count: usize,
 }
 
 impl SessionMetadata {
@@ -87,6 +95,7 @@ impl SessionMetadata {
         git_cache: &mut HashMap<String, GitContext>,
     ) -> SessionRecord {
         let alias = index.get_alias(provider, &self.session_id);
+        let pinned = index.is_pinned(provider, &self.session_id);
         let mut session = new_session_record(
             provider,
             self.session_id,
@@ -102,6 +111,9 @@ impl SessionMetadata {
             self.slug,
             git_cache,
         );
+        session.pinned = pinned;
+        session.model = self.model;
+        session.turn_count = self.turn_count;
         if let Some(lineage) = self.codex_lineage {
             apply_codex_lineage(&mut session, &lineage);
         }
@@ -355,6 +367,10 @@ fn new_session_record(
         agent_depth: 0,
         agent_path: String::new(),
         agent_nickname: String::new(),
+        pinned: false,
+        is_active: false,
+        model: String::new(),
+        turn_count: 0,
     }
 }
 
@@ -389,17 +405,30 @@ fn read_codex_session_file(file_path: &Path) -> Result<Option<SessionMetadata>> 
     let mut meta: Option<Value> = None;
     let mut preview = String::new();
     let mut fallback_preview = String::new();
+    let mut model = String::new();
+    let mut scanned_lines = 0usize;
 
     for line in reader.lines() {
         let line = line?;
         if line.trim().is_empty() {
             continue;
         }
+        scanned_lines += 1;
         let Ok(entry) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
-        if meta.is_none() && strv(&entry, "type") == "session_meta" {
+        let entry_type = strv(&entry, "type");
+        if meta.is_none() && entry_type == "session_meta" {
             meta = obj(&entry, "payload").cloned();
+        }
+        if model.is_empty()
+            && matches!(entry_type.as_str(), "turn_context" | "token_usage_record")
+            && let Some(payload) = obj(&entry, "payload")
+        {
+            let candidate_model = strv(payload, "model");
+            if !candidate_model.is_empty() {
+                model = candidate_model;
+            }
         }
 
         let candidate = codex_preview_candidate(&entry);
@@ -411,7 +440,7 @@ fn read_codex_session_file(file_path: &Path) -> Result<Option<SessionMetadata>> 
                 preview = candidate;
             }
         }
-        if meta.is_some() && !preview.is_empty() {
+        if meta.is_some() && !preview.is_empty() && (!model.is_empty() || scanned_lines >= 48) {
             break;
         }
     }
@@ -453,6 +482,8 @@ fn read_codex_session_file(file_path: &Path) -> Result<Option<SessionMetadata>> 
         slug: String::new(),
         codex_lineage: lineage,
         claude_lineage: None,
+        model,
+        turn_count: 0,
     }))
 }
 
@@ -507,6 +538,8 @@ fn read_claude_session_file(
     let mut recorded_branch_name = String::new();
     let mut recorded_detached_head = false;
     let mut slug = String::new();
+    let mut model = String::new();
+    let mut turn_count = 0usize;
 
     for line in reader.lines() {
         let line = line?;
@@ -516,6 +549,19 @@ fn read_claude_session_file(
         let Ok(entry) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
+
+        let entry_type = strv(&entry, "type");
+        if matches!(entry_type.as_str(), "user" | "assistant") {
+            turn_count += 1;
+        }
+        if entry_type == "assistant"
+            && let Some(message) = obj(&entry, "message")
+        {
+            let candidate_model = strv(message, "model");
+            if !candidate_model.is_empty() {
+                model = candidate_model;
+            }
+        }
 
         if session_id.is_empty() {
             session_id = strv(&entry, "sessionId");
@@ -642,6 +688,8 @@ fn read_claude_session_file(
         slug,
         codex_lineage: None,
         claude_lineage,
+        model,
+        turn_count,
     }))
 }
 
@@ -805,6 +853,78 @@ fn opencode_storage_sizes(
     Ok(sizes)
 }
 
+fn opencode_session_stats(
+    conn: &Connection,
+    layout: OpenCodeLayout,
+) -> (HashMap<String, String>, HashMap<String, usize>) {
+    let mut models = HashMap::new();
+    let mut counts = HashMap::new();
+    let query = match layout {
+        OpenCodeLayout::Legacy => "select session_id, data from message order by time_created asc",
+        OpenCodeLayout::V2 => {
+            "select session_id, type, data from session_message where type in ('user','assistant') order by seq asc"
+        }
+    };
+    let Ok(mut stmt) = conn.prepare(query) else {
+        return (models, counts);
+    };
+    match layout {
+        OpenCodeLayout::Legacy => {
+            if let Ok(rows) = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            }) {
+                for (session_id, data) in rows.flatten() {
+                    if let Ok(v) = serde_json::from_str::<Value>(&data) {
+                        let role = strv(&v, "role");
+                        if matches!(role.as_str(), "user" | "assistant") {
+                            *counts.entry(session_id.clone()).or_insert(0) += 1;
+                        }
+                        let m = strv(&v, "modelID");
+                        let m = if m.is_empty() { strv(&v, "model") } else { m };
+                        if !m.is_empty() {
+                            models.insert(session_id, m);
+                        }
+                    }
+                }
+            }
+        }
+        OpenCodeLayout::V2 => {
+            if let Ok(rows) = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            }) {
+                for (session_id, msg_type, data) in rows.flatten() {
+                    *counts.entry(session_id.clone()).or_insert(0) += 1;
+                    if msg_type == "assistant"
+                        && let Ok(v) = serde_json::from_str::<Value>(&data)
+                    {
+                        let m = obj(&v, "model")
+                            .and_then(|mv| {
+                                mv.as_str().map(ToOwned::to_owned).or_else(|| {
+                                    let id = strv(mv, "modelID");
+                                    if !id.is_empty() {
+                                        Some(id)
+                                    } else {
+                                        let name = strv(mv, "id");
+                                        (!name.is_empty()).then_some(name)
+                                    }
+                                })
+                            })
+                            .unwrap_or_default();
+                        if !m.is_empty() {
+                            models.insert(session_id, m);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (models, counts)
+}
+
 fn load_opencode_sessions_from_db(
     db_path: &Path,
     index: &AliasIndex,
@@ -840,6 +960,7 @@ fn load_opencode_sessions_from_db(
     )?;
     let previews = opencode_preview_index(conn, layout)?;
     let storage_sizes = opencode_storage_sizes(conn, layout)?;
+    let (session_models, session_counts) = opencode_session_stats(conn, layout);
     let has_parent = columns.iter().any(|c| c == "parent_id");
     let parent = if has_parent {
         "coalesce(s.parent_id,'')"
@@ -910,6 +1031,9 @@ fn load_opencode_sessions_from_db(
             + session.project_path.len() as u64
             + session.display_title.len() as u64
             + session.branch_display.len() as u64;
+        session.pinned = index.is_pinned(ProviderKind::Opencode, &session_id);
+        session.model = session_models.get(&session_id).cloned().unwrap_or_default();
+        session.turn_count = session_counts.get(&session_id).copied().unwrap_or(0);
         if !parent.is_empty() && parent != session.session_id {
             session.is_agent = true;
             session.parent_session_id = parent;
@@ -996,6 +1120,7 @@ pub fn load_sessions(provider: ProviderKind, index: &AliasIndex) -> Result<Vec<S
                 .into_iter()
                 .map(|conversation| {
                     let alias = index.get_alias(provider, &conversation.id);
+                    let pinned = index.is_pinned(provider, &conversation.id);
                     let mut session = new_session_record(
                         provider,
                         conversation.id,
@@ -1013,6 +1138,10 @@ pub fn load_sessions(provider: ProviderKind, index: &AliasIndex) -> Result<Vec<S
                     );
                     session.storage_bytes = conversation.storage_bytes;
                     session.supports_delete = !conversation.active;
+                    session.pinned = pinned;
+                    session.is_active = conversation.active;
+                    session.turn_count = conversation.step_count;
+                    session.model = conversation.model;
                     if conversation.depth > 0
                         && crate::antigravity::valid_id(&conversation.parent)
                         && conversation.parent != session.session_id
@@ -1101,6 +1230,38 @@ pub fn load_sessions(provider: ProviderKind, index: &AliasIndex) -> Result<Vec<S
             .then_with(|| left.session_id.cmp(&right.session_id))
     });
     Ok(resolve_lineage(sessions))
+}
+
+pub fn load_all_sessions() -> (Vec<SessionRecord>, Vec<(ProviderKind, String)>) {
+    let mut results = Vec::new();
+    let mut errors = Vec::new();
+    std::thread::scope(|scope| {
+        let handles = ProviderKind::all()
+            .into_iter()
+            .map(|provider| {
+                scope.spawn(move || -> (ProviderKind, Result<Vec<SessionRecord>>) {
+                    let loaded = AliasIndex::load(provider)
+                        .and_then(|index| load_sessions(provider, &index));
+                    (provider, loaded)
+                })
+            })
+            .collect::<Vec<_>>();
+        for handle in handles {
+            match handle.join() {
+                Ok((_, Ok(mut list))) => results.append(&mut list),
+                Ok((provider, Err(err))) => errors.push((provider, format!("{err:#}"))),
+                Err(_) => {}
+            }
+        }
+    });
+    results.sort_by(|left, right| {
+        right
+            .last_updated
+            .cmp(&left.last_updated)
+            .then_with(|| left.project_path.cmp(&right.project_path))
+            .then_with(|| left.session_id.cmp(&right.session_id))
+    });
+    (results, errors)
 }
 
 fn resolve_lineage(mut sessions: Vec<SessionRecord>) -> Vec<SessionRecord> {
@@ -1238,135 +1399,380 @@ pub fn display_sessions(sessions: &[SessionRecord]) -> Vec<DisplaySession> {
     display
 }
 
-pub fn filter_display_sessions(sessions: &[SessionRecord], query: &str) -> Vec<DisplaySession> {
-    let display = display_sessions(sessions);
-    let normalized = query.trim().trim_matches('"').trim();
-    if normalized.is_empty() {
-        return display;
-    }
+#[derive(Clone, Debug, Default)]
+pub struct QueryContext<'a> {
+    pub cwd_filter: Option<&'a str>,
+    pub deep_matches: Option<&'a HashSet<(ProviderKind, String)>>,
+    pub provider_filter: Option<ProviderKind>,
+}
 
-    if normalized.chars().all(|ch| ch.is_ascii_digit()) {
-        return display
-            .into_iter()
-            .filter(|entry| {
-                !entry.session.is_agent
-                    && entry.display_number > 0
-                    && entry.display_number.to_string().starts_with(normalized)
-            })
-            .collect();
-    }
-
-    let lower = normalized.to_ascii_lowercase();
-    let (mode, needle) = if let Some(rest) = lower
+fn entry_matches_token(
+    entry: &DisplaySession,
+    token: &str,
+    deep_matches: Option<&HashSet<(ProviderKind, String)>>,
+) -> bool {
+    let lower = token.to_ascii_lowercase();
+    if let Some(rest) = lower
         .strip_prefix("title:")
         .or_else(|| lower.strip_prefix("t:"))
     {
-        ("title", rest.trim().to_string())
-    } else if let Some(rest) = lower
+        if rest.is_empty() {
+            return true;
+        }
+        return entry
+            .session
+            .display_title
+            .to_ascii_lowercase()
+            .contains(rest)
+            || entry
+                .session
+                .agent_nickname
+                .to_ascii_lowercase()
+                .contains(rest)
+            || entry.session.agent_path.to_ascii_lowercase().contains(rest);
+    }
+    if let Some(rest) = lower
         .strip_prefix("repo:")
         .or_else(|| lower.strip_prefix("r:"))
     {
-        ("repo", rest.trim().to_string())
-    } else if let Some(rest) = lower
+        if rest.is_empty() {
+            return true;
+        }
+        return !entry.session.is_agent
+            && (entry.session.repo_name.to_ascii_lowercase().contains(rest)
+                || entry
+                    .session
+                    .project_name
+                    .to_ascii_lowercase()
+                    .contains(rest));
+    }
+    if let Some(rest) = lower
         .strip_prefix("branch:")
         .or_else(|| lower.strip_prefix("b:"))
     {
-        ("branch", rest.trim().to_string())
-    } else {
-        ("default", lower)
-    };
-
-    if needle.trim().is_empty() {
-        return display;
+        if rest.is_empty() {
+            return true;
+        }
+        return !entry.session.is_agent
+            && entry
+                .session
+                .branch_display
+                .to_ascii_lowercase()
+                .contains(rest);
+    }
+    if let Some(rest) = lower
+        .strip_prefix("provider:")
+        .or_else(|| lower.strip_prefix("p:"))
+    {
+        if rest.is_empty() {
+            return true;
+        }
+        return !entry.session.is_agent && entry.session.provider.matches_token(rest);
+    }
+    if let Some(rest) = lower
+        .strip_prefix("in:")
+        .or_else(|| lower.strip_prefix("grep:"))
+    {
+        if rest.is_empty() {
+            return true;
+        }
+        if let Some(matches) = deep_matches {
+            return matches.contains(&(entry.session.provider, entry.session.session_id.clone()));
+        }
+        return entry.session.preview.to_ascii_lowercase().contains(rest)
+            || entry
+                .session
+                .display_title
+                .to_ascii_lowercase()
+                .contains(rest);
+    }
+    if let Some(rest) = lower.strip_prefix("is:") {
+        return match rest {
+            "pinned" | "pin" | "star" | "starred" => {
+                !entry.session.is_agent && entry.session.pinned
+            }
+            "live" | "active" | "running" => !entry.session.is_agent && entry.session.is_active,
+            "missing" | "broken" => !entry.session.is_agent && !entry.session.project_exists,
+            _ => true,
+        };
+    }
+    if let Some(rest) = lower.strip_prefix('#')
+        && !rest.is_empty()
+        && rest.chars().all(|ch| ch.is_ascii_digit())
+    {
+        return !entry.session.is_agent
+            && entry.display_number > 0
+            && entry.display_number.to_string().starts_with(rest);
     }
 
-    let matched_ids = display
-        .iter()
-        .filter(|entry| match mode {
-            "title" => {
-                entry
-                    .session
-                    .display_title
-                    .to_ascii_lowercase()
-                    .contains(&needle)
-                    || entry
-                        .session
-                        .agent_nickname
-                        .to_ascii_lowercase()
-                        .contains(&needle)
-                    || entry
-                        .session
-                        .agent_path
-                        .to_ascii_lowercase()
-                        .contains(&needle)
-            }
-            "repo" => {
-                !entry.session.is_agent
-                    && entry
-                        .session
-                        .repo_name
-                        .to_ascii_lowercase()
-                        .contains(&needle)
-            }
-            "branch" => {
-                !entry.session.is_agent
-                    && entry
-                        .session
-                        .branch_display
-                        .to_ascii_lowercase()
-                        .contains(&needle)
-            }
-            _ => {
-                if entry.session.is_agent {
+    if entry.session.is_agent {
+        entry
+            .session
+            .agent_nickname
+            .to_ascii_lowercase()
+            .contains(&lower)
+            || entry
+                .session
+                .agent_path
+                .to_ascii_lowercase()
+                .contains(&lower)
+    } else {
+        entry
+            .session
+            .project_name
+            .to_ascii_lowercase()
+            .contains(&lower)
+            || entry
+                .session
+                .repo_name
+                .to_ascii_lowercase()
+                .contains(&lower)
+            || entry
+                .session
+                .branch_display
+                .to_ascii_lowercase()
+                .contains(&lower)
+            || entry
+                .session
+                .display_title
+                .to_ascii_lowercase()
+                .contains(&lower)
+            || entry.session.preview.to_ascii_lowercase().contains(&lower)
+            || entry.session.model.to_ascii_lowercase().contains(&lower)
+            || entry
+                .session
+                .provider
+                .short_code()
+                .to_ascii_lowercase()
+                .contains(&lower)
+            || security_scan_identity(&entry.session.project_path)
+                .is_some_and(|scan| scan.label.to_ascii_lowercase().contains(&lower))
+    }
+}
+
+pub fn extract_deep_search_term(query: &str) -> Option<String> {
+    let trimmed = query.trim();
+    for token in trimmed.split_whitespace() {
+        let lower = token.to_ascii_lowercase();
+        if let Some(rest) = lower
+            .strip_prefix("in:")
+            .or_else(|| lower.strip_prefix("grep:"))
+            && !rest.trim().is_empty()
+        {
+            return Some(rest.trim().to_string());
+        }
+    }
+    None
+}
+
+fn path_matches_cwd(session: &SessionRecord, cwd: &str) -> bool {
+    if cwd.trim().is_empty() {
+        return true;
+    }
+    let norm_cwd = crate::paths::normalize_path(cwd).to_ascii_lowercase();
+    let norm_proj = session.project_path.to_ascii_lowercase();
+    let norm_repo = session.repo_root.to_ascii_lowercase();
+    (!norm_proj.is_empty()
+        && (norm_proj == norm_cwd
+            || norm_proj.starts_with(&format!("{norm_cwd}/"))
+            || norm_cwd.starts_with(&format!("{norm_proj}/"))))
+        || (!norm_repo.is_empty()
+            && (norm_repo == norm_cwd
+                || norm_cwd.starts_with(&format!("{norm_repo}/"))
+                || norm_repo.starts_with(&format!("{norm_cwd}/"))))
+}
+
+pub fn filter_display_sessions(sessions: &[SessionRecord], query: &str) -> Vec<DisplaySession> {
+    filter_display_sessions_with_context(sessions, query, &QueryContext::default())
+}
+
+pub fn filter_display_sessions_with_context(
+    sessions: &[SessionRecord],
+    query: &str,
+    ctx: &QueryContext<'_>,
+) -> Vec<DisplaySession> {
+    let scoped_sessions: Vec<SessionRecord>;
+    let source = if let Some(provider) = ctx.provider_filter {
+        scoped_sessions = sessions
+            .iter()
+            .filter(|s| s.provider == provider)
+            .cloned()
+            .collect();
+        &scoped_sessions
+    } else {
+        sessions
+    };
+    let display = display_sessions(source);
+    let normalized = query.trim().trim_matches('"').trim();
+
+    let cwd_active = ctx.cwd_filter.filter(|c| !c.trim().is_empty());
+    let apply_cwd = |list: Vec<DisplaySession>| -> Vec<DisplaySession> {
+        let Some(cwd) = cwd_active else {
+            return list;
+        };
+        let matching_roots = list
+            .iter()
+            .filter(|e| !e.session.is_agent && path_matches_cwd(&e.session, cwd))
+            .map(|e| (e.session.provider, e.session.session_id.clone()))
+            .collect::<HashSet<_>>();
+        list.into_iter()
+            .filter(|e| {
+                if e.session.is_agent {
+                    matching_roots
+                        .contains(&(e.session.provider, e.session.root_session_id.clone()))
+                        || path_matches_cwd(&e.session, cwd)
+                } else {
+                    matching_roots.contains(&(e.session.provider, e.session.session_id.clone()))
+                }
+            })
+            .collect()
+    };
+
+    if normalized.is_empty() {
+        return apply_cwd(display);
+    }
+
+    if normalized.chars().all(|ch| ch.is_ascii_digit()) {
+        return apply_cwd(
+            display
+                .into_iter()
+                .filter(|entry| {
+                    !entry.session.is_agent
+                        && entry.display_number > 0
+                        && entry.display_number.to_string().starts_with(normalized)
+                })
+                .collect(),
+        );
+    }
+
+    let lower = normalized.to_ascii_lowercase();
+    let has_secondary_prefix = lower.split_whitespace().skip(1).any(|tok| {
+        tok.starts_with("title:")
+            || tok.starts_with("t:")
+            || tok.starts_with("repo:")
+            || tok.starts_with("r:")
+            || tok.starts_with("branch:")
+            || tok.starts_with("b:")
+            || tok.starts_with("provider:")
+            || tok.starts_with("p:")
+            || tok.starts_with("in:")
+            || tok.starts_with("grep:")
+            || tok.starts_with("is:")
+    });
+
+    // Preserve exact multi-word phrase matching for single-prefix queries like `title:AG local alias`.
+    let single_phrase = if !has_secondary_prefix {
+        if let Some(rest) = lower
+            .strip_prefix("title:")
+            .or_else(|| lower.strip_prefix("t:"))
+        {
+            Some(("title", rest.trim().to_string()))
+        } else if let Some(rest) = lower
+            .strip_prefix("repo:")
+            .or_else(|| lower.strip_prefix("r:"))
+        {
+            Some(("repo", rest.trim().to_string()))
+        } else if let Some(rest) = lower
+            .strip_prefix("branch:")
+            .or_else(|| lower.strip_prefix("b:"))
+        {
+            Some(("branch", rest.trim().to_string()))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let matched_ids = if let Some((mode, needle)) = single_phrase {
+        if needle.is_empty() {
+            return apply_cwd(display);
+        }
+        display
+            .iter()
+            .filter(|entry| match mode {
+                "title" => {
                     entry
                         .session
-                        .agent_nickname
+                        .display_title
                         .to_ascii_lowercase()
                         .contains(&needle)
+                        || entry
+                            .session
+                            .agent_nickname
+                            .to_ascii_lowercase()
+                            .contains(&needle)
                         || entry
                             .session
                             .agent_path
                             .to_ascii_lowercase()
                             .contains(&needle)
-                } else {
-                    let project_match = entry
-                        .session
-                        .project_name
-                        .to_ascii_lowercase()
-                        .contains(&needle)
-                        || entry
+                }
+                "repo" => {
+                    !entry.session.is_agent
+                        && entry
                             .session
                             .repo_name
                             .to_ascii_lowercase()
-                            .contains(&needle);
-                    project_match
-                        || security_scan_identity(&entry.session.project_path)
-                            .is_some_and(|scan| scan.label.to_ascii_lowercase().contains(&needle))
+                            .contains(&needle)
                 }
-            }
-        })
-        .map(|entry| entry.session.session_id.clone())
-        .collect::<HashSet<_>>();
+                "branch" => {
+                    !entry.session.is_agent
+                        && entry
+                            .session
+                            .branch_display
+                            .to_ascii_lowercase()
+                            .contains(&needle)
+                }
+                _ => false,
+            })
+            .map(|entry| (entry.session.provider, entry.session.session_id.clone()))
+            .collect::<HashSet<_>>()
+    } else {
+        let tokens = normalized.split_whitespace().collect::<Vec<_>>();
+        display
+            .iter()
+            .filter(|entry| {
+                tokens
+                    .iter()
+                    .all(|tok| entry_matches_token(entry, tok, ctx.deep_matches))
+            })
+            .map(|entry| (entry.session.provider, entry.session.session_id.clone()))
+            .collect::<HashSet<_>>()
+    };
 
     let mut included_ids = matched_ids.clone();
     for entry in &display {
-        if entry.session.is_agent && matched_ids.contains(&entry.session.session_id) {
-            included_ids.insert(entry.session.root_session_id.clone());
+        let key = (entry.session.provider, entry.session.session_id.clone());
+        if entry.session.is_agent && matched_ids.contains(&key) {
+            included_ids.insert((
+                entry.session.provider,
+                entry.session.root_session_id.clone(),
+            ));
             let mut parent_id = entry.session.parent_session_id.clone();
-            while !parent_id.is_empty() && included_ids.insert(parent_id.clone()) {
+            while !parent_id.is_empty()
+                && included_ids.insert((entry.session.provider, parent_id.clone()))
+            {
                 parent_id = display
                     .iter()
-                    .find(|candidate| candidate.session.session_id == parent_id)
+                    .find(|candidate| {
+                        candidate.session.provider == entry.session.provider
+                            && candidate.session.session_id == parent_id
+                    })
                     .map(|candidate| candidate.session.parent_session_id.clone())
                     .unwrap_or_default();
             }
         }
     }
 
-    display
-        .into_iter()
-        .filter(|entry| included_ids.contains(&entry.session.session_id))
-        .collect()
+    apply_cwd(
+        display
+            .into_iter()
+            .filter(|entry| {
+                included_ids.contains(&(entry.session.provider, entry.session.session_id.clone()))
+            })
+            .collect(),
+    )
 }
 
 pub fn find_session<'a>(
@@ -1447,6 +1853,10 @@ mod tests {
             agent_depth: 0,
             agent_path: String::new(),
             agent_nickname: String::new(),
+            pinned: false,
+            is_active: false,
+            model: String::new(),
+            turn_count: 0,
         }
     }
 
@@ -1505,6 +1915,47 @@ mod tests {
         let filtered = filter_display_sessions(&sessions, "title:title 2");
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].session.project_name, "beta");
+    }
+
+    #[test]
+    fn smart_multi_token_search_matches_titles_providers_pins_and_cwd() {
+        let mut s1 = sample_session("atlas", 1);
+        s1.display_title = "Add passkey sign-in flow".to_string();
+        s1.provider = ProviderKind::Antigravity;
+        s1.pinned = true;
+        let mut s2 = sample_session("atlas", 2);
+        s2.display_title = "Audit webhook signature check".to_string();
+        s2.provider = ProviderKind::Codex;
+        s2.is_active = true;
+        let s3 = sample_session("orbit", 3);
+
+        let all = vec![s1, s2, s3];
+        // Plain title search without needing `title:` prefix.
+        let by_title = filter_display_sessions(&all, "passkey");
+        assert_eq!(by_title.len(), 1);
+        assert_eq!(by_title[0].session.session_id, "session-1");
+
+        // Multi-token AND across project + title.
+        let multi = filter_display_sessions(&all, "atlas webhook");
+        assert_eq!(multi.len(), 1);
+        assert_eq!(multi[0].session.session_id, "session-2");
+
+        // Provider + pinned + live qualifiers.
+        let pinned = filter_display_sessions(&all, "is:pinned");
+        assert_eq!(pinned.len(), 1);
+        assert_eq!(pinned[0].session.session_id, "session-1");
+        let live = filter_display_sessions(&all, "p:codex is:live");
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].session.session_id, "session-2");
+
+        // CWD filter scopes to matching workspace path.
+        let ctx = QueryContext {
+            cwd_filter: Some("/tmp/orbit"),
+            ..QueryContext::default()
+        };
+        let cwd_only = filter_display_sessions_with_context(&all, "", &ctx);
+        assert_eq!(cwd_only.len(), 1);
+        assert_eq!(cwd_only[0].session.project_name, "orbit");
     }
 
     #[test]

@@ -2,19 +2,21 @@
 
 Agent Session Hub is a native Rust CLI with provider launchers `csx`, `clx`, `opx`, `agx`, plus the generic `sessionhub` entrypoint. Browsing does not require PowerShell; Windows installation and post-exit updating use PowerShell helpers.
 
-- `src/app.rs`: CLI dispatch, hidden helper commands, browser actions
-- `src/provider.rs`: provider metadata and launcher identity
-- `src/session.rs`: Codex and Claude JSONL parsing plus OpenCode SQLite parsing, git context, query filtering
-- `src/antigravity.rs`: read-only Antigravity browsing, per-conversation storage accounting, and scoped offline deletion/restoration
+- `src/app.rs`: CLI dispatch, unified cross-AI entrypoints, hidden helper commands, browser actions
+- `src/provider.rs`: provider metadata, badge codes, and launcher identity
+- `src/session.rs`: Codex and Claude JSONL parsing plus OpenCode SQLite parsing, parallel multi-provider loading, git context, multi-token query filtering
+- `src/transcript.rs`: lazy bounded multi-turn preview extraction, deep full-transcript search (Antigravity FTS5, OpenCode SQLite, Codex/Claude JSONL), Cross-AI Markdown handoff generation, and clipboard integration
+- `src/tui.rs`: native `ratatui`/`crossterm` TUI rendered to stderr with provider tabs, semantic heat colors, inline agent tree expansion, rich scrollable preview, mouse support, and inline modals (rename, new chat, copy, handoff, delete, cleanup dashboard, help)
+- `src/antigravity.rs`: read-only Antigravity browsing, `transcript.jsonl` title fallback, FTS5 search, per-conversation storage accounting, and scoped offline deletion/restoration
 - `src/local_store.rs`: bounded history paths, compressed recovery archives, quarantine/rollback, and Claude deletion
 - `src/provider_process.rs`: writer diagnostics, Unix native-launch interrupt handling, and verified Linux close-before-delete plans
 - `src/cleanup.rs`: retention groups, Codex scan recognition, opt-in old-chat cleanup, and descendant protection
-- `src/config.rs`: alias persistence and legacy index migration
+- `src/config.rs`: alias and pin (`★`) persistence and legacy index migration
 - `src/atomic.rs`: same-directory staged writes with flush and replacement
 - `src/update.rs`: stable-release checks, bounded verified downloads, managed-install detection, and launcher transactions
 - `src/update-windows.ps1`: post-exit replacement/rollback for Windows executable locks
 - `src/cache.rs`: disposable, incremental Codex and Claude metadata cache
-- `src/browser.rs`: `fzf` integration, row format, preview rendering
+- `src/browser.rs`: optional legacy `--fzf` picker integration, row format, preview rendering
 - `src/shell.rs`: shell profile integration for bash, zsh, fish, PowerShell, and Windows `cmd`
 - `src/terminal.rs`: selected-workspace scope and safe terminal directory notifications
 - `install.sh` / `install.ps1`: local build or release-binary installation

@@ -2135,3 +2135,157 @@ fn cleanup_skips_a_scan_that_resumes_during_selection() {
     assert!(source.exists());
     assert!(String::from_utf8_lossy(&output.stderr).contains("Skipped 1 groups"));
 }
+
+#[test]
+fn antigravity_empty_summary_uses_local_transcript_fallback_and_pins_roundtrip() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let conn = antigravity_fixture(root);
+    let project = root.join("Sicilia café project");
+    conn.execute(
+        "INSERT INTO conversation_summaries VALUES ('ag-untitled', '', '', '2026-12-21 21:46:00+00:00', ?1)",
+        [json!([reqwest::Url::from_directory_path(&project)
+            .unwrap()
+            .as_str()])
+        .to_string()],
+    )
+    .unwrap();
+    fs::copy(
+        root.join("sessions/conversations/ag-chat.db"),
+        root.join("sessions/conversations/ag-untitled.db"),
+    )
+    .unwrap();
+    let tx_dir = root.join("sessions/brain/ag-untitled/.system_generated/logs");
+    fs::create_dir_all(&tx_dir).unwrap();
+    fs::write(
+        tx_dir.join("transcript.jsonl"),
+        format!(
+            "{}\n{}\n",
+            json!({"type":"USER_INPUT","content":"<USER_REQUEST>\nDiagnosing random PC reboots on Linux\n</USER_REQUEST>"}),
+            json!({"type":"PLANNER_RESPONSE","model":"gemini-3-pro"})
+        ),
+    )
+    .unwrap();
+
+    let out = cli(root, &["antigravity", "__query"]);
+    assert!(out.status.success());
+    let rows = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        rows.contains("Diagnosing random PC reboots on Linux"),
+        "expected transcript fallback title in rows: {rows}"
+    );
+    assert!(!rows.contains("Antigravity CLI session ag-untitled"));
+
+    // Pin and unpin CLI commands roundtrip cleanly.
+    assert!(
+        cli(root, &["antigravity", "pin", "ag-untitled"])
+            .status
+            .success()
+    );
+    let idx: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join("config/antigravity-index.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        idx["providers"]["antigravity"]["sessions"]["ag-untitled"]["pinned"],
+        true
+    );
+    assert!(
+        cli(root, &["antigravity", "unpin", "ag-untitled"])
+            .status
+            .success()
+    );
+    let idx: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join("config/antigravity-index.json")).unwrap())
+            .unwrap();
+    assert!(
+        idx["providers"]["antigravity"]["sessions"]
+            .get("ag-untitled")
+            .is_none()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn cross_provider_resume_new_and_cd_tokens_work_through_resume_handler() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let project = root.join("workspace");
+    fs::create_dir(&project).unwrap();
+    let bin = root.join("bin");
+    fs::create_dir(&bin).unwrap();
+    for native in ["codex", "agy"] {
+        let p = bin.join(native);
+        fs::write(
+            &p,
+            format!("#!/bin/sh\nprintf 'BIN={native} ARGS=%s CWD=%s\\n' \"$*\" \"$PWD\"\n"),
+        )
+        .unwrap();
+        fs::set_permissions(p, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    )))
+    .unwrap();
+
+    // Cross-provider resume from `csx` to Antigravity:
+    let cross = cli_command(
+        root,
+        &[
+            "codex",
+            "--resume",
+            "__ash_resume__:antigravity:ag-123",
+            "--project-path",
+            project.to_str().unwrap(),
+        ],
+    )
+    .env("PATH", &path)
+    .output()
+    .unwrap();
+    assert!(
+        cross.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cross.stderr)
+    );
+    let out = String::from_utf8(cross.stdout).unwrap();
+    assert!(out.contains("BIN=agy ARGS=--conversation ag-123"), "{out}");
+
+    // New chat token:
+    let fresh = cli_command(
+        root,
+        &[
+            "codex",
+            "--resume",
+            "__ash_new__:codex",
+            "--project-path",
+            project.to_str().unwrap(),
+        ],
+    )
+    .env("PATH", &path)
+    .output()
+    .unwrap();
+    assert!(
+        fresh.status.success(),
+        "{}",
+        String::from_utf8_lossy(&fresh.stderr)
+    );
+    let out = String::from_utf8(fresh.stdout).unwrap();
+    assert!(out.contains("BIN=codex ARGS=--cd "), "{out}");
+
+    // Open-dir-only token returns immediately with success:
+    let cd_only = cli_command(
+        root,
+        &[
+            "codex",
+            "--resume",
+            "__ash_cd__",
+            "--project-path",
+            project.to_str().unwrap(),
+        ],
+    )
+    .env("PATH", &path)
+    .output()
+    .unwrap();
+    assert!(cd_only.status.success());
+    assert!(cd_only.stdout.is_empty());
+}

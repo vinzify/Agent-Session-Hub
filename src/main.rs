@@ -14,6 +14,8 @@ mod provider_process;
 mod session;
 mod shell;
 mod terminal;
+mod transcript;
+mod tui;
 mod update;
 
 use anyhow::Result;

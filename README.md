@@ -1,7 +1,7 @@
 <h1 align="center">Agent Session Hub</h1>
 
 <p align="center">
-  Find, preview, and resume your AI coding sessions from the terminal.
+  Unified native terminal hub to find, preview, hand off, and resume AI coding sessions across Codex, Claude, OpenCode, and Antigravity.
 </p>
 
 <p align="center">
@@ -14,36 +14,49 @@
 <p align="center">
   <a href="#install">Install</a> ·
   <a href="#everyday-use">Usage</a> ·
+  <a href="#cross-ai-handoff--quick-actions">Handoff</a> ·
   <a href="#storage-cleanup">Storage cleanup</a> ·
   <a href="#supported-providers">Providers</a> ·
   <a href="#google-antigravity-cli">Antigravity</a> ·
   <a href="./CONTRIBUTING.md">Contribute</a>
 </p>
 
-Agent Session Hub is a native Rust CLI for **Codex CLI, Claude Code, OpenCode,
-and Google Antigravity CLI**.
-It brings local session history into an `fzf` picker, groups conversations by
-workspace, and reopens them from the right project directory.
+Agent Session Hub is a native Rust TUI and CLI for **Codex CLI, Claude Code,
+OpenCode, and Google Antigravity CLI**.
+It unifies local session history across all four AIs into a fast, truecolor
+native terminal interface (`ratatui`), groups conversations by workspace,
+previews recent turns, exports Cross-AI handoff packets, and reopens sessions
+from the right project directory.
 
-![Session picker with workspace grouping, an expanded agent tree, storage sizes, and a preview pane](./docs/images/session-picker.png)
+![Unified native TUI showing cross-AI provider tabs, pinned chats, live status, expanded agent tree, storage heat, and a rich multi-turn preview pane](./docs/images/session-picker.png)
 
-*Actual terminal capture using fictional projects and sessions. Colors and layout
-follow your terminal and `fzf` configuration.*
+*Actual terminal capture using fictional multi-provider projects and sessions.*
 
 ## Why use it?
 
-- **Get back to work quickly.** Search across projects and branches, preview a
-  conversation, and press `Enter` to resume.
-- **Keep history readable.** Connected agents sit beneath their parent chat;
-  generated Codex security scans collapse into one expandable row per run.
-- **Understand storage use.** See individual session sizes, connected agent
-  totals, and combined workspace totals.
-- **Manage sessions in place.** Rename conversations, reset aliases, or delete
-  supported sessions from the picker.
-- **Keep large histories responsive.** An incremental metadata cache reuses
-  unchanged Codex and Claude logs while refreshing aliases and Git information.
-- **Use your existing tools.** No hosted account or additional runtime is
-  required; release installs include a native executable.
+- **One hub across every AI.** Run `sessionhub` to search and browse Codex,
+  Claude, OpenCode, and Antigravity together with color-coded provider pills
+  and live tabs (`Shift+Tab` / `Ctrl-P` / mouse click) — or jump straight in
+  with `csx`, `clx`, `opx`, or `agx`.
+- **Instant multi-token & deep transcript search.** Plain typing matches
+  titles, aliases, previews, projects, branches, and models simultaneously
+  (`atlas passkey`, `p:agy`, `is:pinned`, `is:live`). Press `Ctrl-F` (or
+  type `in:<term>`) to grep inside full conversations across JSONL, OpenCode
+  SQLite, and Antigravity's `conversations_fts` index.
+- **Rich multi-turn previews & Cross-AI Handoff.** See the latest user and
+  assistant turns, model badge, turn/step count, and chat-vs-agent storage bar
+  in the scrollable preview pane. Press `Ctrl-X` to generate a Markdown handoff
+  packet and jump straight into another AI with your context copied.
+- **Keep history readable & pinned.** Pin (`Ctrl-B`) active chats to the top,
+  spot live running sessions (`● LIVE`), expand connected agent trees inline
+  (`→` / `Ctrl-A`) without losing your cursor or search query, and collapse
+  generated Codex security scans.
+- **Built-in Storage Cleanup Dashboard.** Press `Ctrl-K` (or `F2`) inside the
+  hub to inspect reclaimable space, old agents/scans, and recovery backup
+  totals — or sort the list by largest storage (`Ctrl-S`).
+- **Zero external UI dependency.** The native TUI works out of the box on
+  Linux, macOS, and Windows without requiring `fzf` (pass `--fzf` or set
+  `AGENT_SESSION_HUB_UI=fzf` if you ever prefer the legacy `fzf` picker).
 
 ## Install
 
@@ -59,9 +72,11 @@ curl -fsSL https://github.com/vinzify/Agent-Session-Hub/releases/latest/download
 irm https://github.com/vinzify/Agent-Session-Hub/releases/latest/download/install.ps1 | iex
 ```
 
-You need `fzf` **0.29 or newer** and at least one supported coding CLI in your `PATH`. The installer
-adds `sessionhub`, `csx`, `clx`, `opx`, and `agx`, and sets up shell integration. Reload
-your shell using the command printed by the installer.
+You only need at least one supported coding CLI in your `PATH`. The native TUI
+runs with zero external dependencies (`fzf` 0.29+ is optional and only needed
+if you opt into `--fzf` / `AGENT_SESSION_HUB_UI=fzf`). The installer adds
+`sessionhub`, `csx`, `clx`, `opx`, and `agx`, and sets up shell integration.
+Reload your shell using the command printed by the installer.
 
 Ubuntu 22.04's packaged `fzf` 0.29 is supported. Interactive compatibility is
 checked in CI against fzf 0.29.0 and 0.67.0.
@@ -106,14 +121,17 @@ GitHub with the app version, not your conversations or project paths.
 
 ## Everyday use
 
-Open the provider chooser, or go straight to a specific history:
+Open the unified cross-AI hub, or go straight to a specific provider tab:
 
 ```sh
-sessionhub     # Choose a provider
-csx            # Codex CLI
-clx            # Claude Code
-opx            # OpenCode
-agx            # Google Antigravity CLI (agy)
+sessionhub          # Unified cross-AI TUI (All providers)
+sessionhub .        # Filter immediately to the current directory / repo
+sessionhub auth     # Search across all 4 AIs for "auth"
+csx                 # Start on Codex CLI tab
+clx                 # Start on Claude Code tab
+opx                 # Start on OpenCode tab
+agx                 # Start on Google Antigravity CLI (agy) tab
+sessionhub --fzf    # Optional legacy fzf picker fallback
 ```
 
 Workspaces and conversations appear in order of recent activity. The date column
@@ -142,32 +160,46 @@ and missing-directory guards.
 Type inside the picker, or pass a query when launching it:
 
 ```sh
-csx browse atlas
+sessionhub atlas passkey
+sessionhub .
 csx browse repo:atlas
 clx browse branch:main
-opx browse title:release
-csx browse 12
+opx browse in:migration
+agx browse is:pinned
 ```
 
 | Query | Matches |
 | --- | --- |
-| `atlas` | Project or repository names; also available agent names and paths |
-| `repo:atlas` or `r:atlas` | Repository name |
+| `atlas passkey` | Multi-word AND across titles, aliases, previews, projects, branches, models, and agent names |
+| `.` | Filter to sessions matching the current working directory / Git repo |
+| `in:term` or `grep:term` | Deep full-transcript search across JSONL logs, OpenCode SQLite, and Antigravity FTS5 |
+| `p:agy` / `p:codex` / `p:claude` / `p:opc` | Filter by AI provider (`provider:`) |
+| `repo:atlas` or `r:atlas` | Repository or project name |
 | `branch:main` or `b:main` | Branch name |
 | `title:release` or `t:release` | Conversation title or alias; also agent names and paths |
-| `12` | Conversation numbers beginning with `12` |
+| `is:pinned` / `is:live` | Only pinned (`★`) or currently active (`● LIVE`) sessions |
+| `12` or `#12` | Conversation numbers beginning with `12` |
 
 ### Picker shortcuts
 
 | Key | Action |
 | --- | --- |
-| `Enter` | Resume the selected conversation; a workspace row opens its latest chat |
-| `Ctrl-A` | Expand or collapse a connected agent tree or Codex security-scan run |
-| `Tab` | Mark multiple rows for supported actions |
-| `Ctrl-E` | Rename the selected session with a local alias |
-| `Ctrl-R` | Reset its alias |
-| `Ctrl-D` | Review and confirm deletion, where supported |
-| `Esc` | Close the picker |
+| `Enter` / Double-click | Resume the selected conversation; a workspace row opens its latest chat |
+| `→` / `←` / `Ctrl-A` | Expand or collapse a connected agent tree or workspace inline |
+| `Shift+Tab` / `Ctrl-P` / Click tab | Switch AI provider tabs (`All` · `AGY` · `CDX` · `CLD` · `OPC`) |
+| `Ctrl-F` | Toggle Deep Transcript Grep mode across full conversations |
+| `Ctrl-B` | Pin or unpin (`★`) the selected chat to the top |
+| `Ctrl-S` / `Ctrl-G` | Cycle Sort (`Recent` / `Largest` / `Agents`) & Grouping (`Workspace` / `Project` / `Timeline`) |
+| `Ctrl-W` | Toggle Current Working Directory filter |
+| `Ctrl-N` / `Ctrl-O` | Start a new AI chat in the workspace / open workspace folder (`cd`) only |
+| `Ctrl-Y` / `Ctrl-X` | Quick Copy menu / Cross-AI Handoff Markdown export & switch |
+| `Ctrl-K` / `F2` | Open the built-in Storage Cleanup & Recovery Dashboard |
+| `Tab` | Mark multiple rows for batch deletion |
+| `Ctrl-E` / `Ctrl-R` | Rename the selected session inline / reset its alias |
+| `Ctrl-D` | Confirm and safely delete selected local history |
+| `Shift+↑/↓` / `Alt+J/K` / Wheel | Scroll the rich Preview pane |
+| `F1` / `?` | Open the full shortcuts & search syntax overlay |
+| `Esc` | Clear active filters first, then close the picker |
 
 Searching for an agent keeps its parent conversation visible. Opening that agent
 resumes the connected conversation. Claude agents without their root transcript
@@ -183,11 +215,35 @@ Unix, keeps waiting when the native CLI handles a terminal interrupt.
 Windows console launches likewise keep the hub waiting while Antigravity handles
 Ctrl+C/Ctrl+Break; the native CLI's controls are unchanged.
 
+### Cross-AI Handoff & quick actions
+
+Switching AIs mid-task used to mean re-explaining your repo, branch, and recent
+context from scratch. Highlight any conversation and press **`Ctrl-X`** to open
+the **Cross-AI Handoff Packet** modal:
+
+![Cross-AI Handoff modal generating a Markdown context packet with one-key copy and provider launch](./docs/images/cross-ai-handoff.png)
+
+*Actual terminal capture with fictional session data.*
+
+- **`c` / `Enter`** copies the structured Markdown handoff (source AI, model,
+  workspace, branch, and recent turns) straight to your clipboard (`wl-copy`,
+  `xclip`, `xsel`, `pbcopy`, `clip`, or terminal OSC 52 over SSH).
+- **`s`** saves the packet to a temporary `.md` file and copies its path.
+- **`1`–`4`** copies the handoff to your clipboard and immediately opens a fresh
+  chat in **Antigravity**, **Codex**, **Claude**, or **OpenCode** inside that
+  exact workspace.
+- Need something simpler? Press **`Ctrl-N`** to start a new chat in any
+  workspace, **`Ctrl-O`** to `cd` into the folder without launching an AI, or
+  **`Ctrl-Y`** to copy the resume command, session ID, workspace path, or latest
+  assistant reply.
+
 ### Direct commands
 
 ```sh
 csx rename <session-id> --name "Account recovery"
 csx reset <session-id>
+csx pin <session-id>
+csx unpin <session-id>
 csx delete <session-id>
 csx doctor
 ```
@@ -342,13 +398,17 @@ for the new Claude and Antigravity deletion paths.
 
 | Capability | Codex CLI (`csx`) | Claude Code (`clx`) | OpenCode (`opx`) | Antigravity CLI (`agx`) |
 | --- | --- | --- | --- | --- |
-| Search, preview, and resume | Yes | Yes | Yes | Yes (index preview) |
-| Workspace grouping and local aliases | Yes | Yes | Yes | Yes |
+| Unified TUI tabs, search & resume | Yes | Yes | Yes | Yes |
+| Recent-turn preview & model badge | Yes | Yes | Yes | Yes (`transcript.jsonl` + index) |
+| Deep full-transcript grep (`Ctrl-F` / `in:`) | Yes (JSONL) | Yes (JSONL) | Yes (SQLite) | Yes (FTS5) |
+| Workspace grouping, aliases & pins (`★`) | Yes | Yes | Yes | Yes |
+| Live session indicator (`● LIVE`) | — | — | — | Yes |
+| Cross-AI Markdown handoff (`Ctrl-X`) | Yes | Yes | Yes | Yes |
 | Per-session storage sizes | File size | File size | Estimated payload size | DB + WAL/SHM files |
 | Local session deletion | Yes | Yes (offline + recovery) | Yes (native CLI) | Yes (offline + recovery) |
 | Connected agent trees | Yes | Yes | Yes | Yes |
 | Security-scan grouping | Yes | — | — | — |
-| Age-based storage cleanup | Yes | Yes | Yes | Yes |
+| Age-based storage cleanup (`Ctrl-K`) | Yes | Yes | Yes | Yes |
 
 OpenCode stores sessions in a shared SQLite database. Its displayed sizes are
 estimates of session payloads, not guaranteed disk space reclaimed by deletion.

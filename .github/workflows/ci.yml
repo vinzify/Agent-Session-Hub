@@ -79,6 +79,9 @@ jobs:
           curl -fsSL "https://github.com/junegunn/fzf/releases/download/${{ matrix.tag }}/fzf-${{ matrix.version }}-linux_amd64.tar.gz" -o "$RUNNER_TEMP/fzf.tar.gz"
           tar -xzf "$RUNNER_TEMP/fzf.tar.gz" -C "$RUNNER_TEMP/fzf"
           "$RUNNER_TEMP/fzf/fzf" --version
-      - name: Test real interactive picker
+      - name: Test native TUI picker
+        run: |
+          "$RUNNER_TEMP/ash-fzf-tests/bin/python" scripts/test-native-tui.py --binary target/debug/agent-session-hub
+      - name: Test legacy fzf picker compatibility
         run: |
           "$RUNNER_TEMP/ash-fzf-tests/bin/python" scripts/test-fzf-compat.py --binary target/debug/agent-session-hub --fzf "$RUNNER_TEMP/fzf/fzf"

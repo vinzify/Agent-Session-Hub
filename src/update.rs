@@ -509,6 +509,14 @@ pub struct Notice {
     shown: Option<String>,
 }
 impl Notice {
+    pub fn banner_label(&self) -> Option<String> {
+        self.shown.as_ref().and_then(|msg| {
+            msg.split_whitespace()
+                .find(|w| w.starts_with('v') && w.len() > 1)
+                .map(|v| format!("update {v}"))
+        })
+    }
+
     pub fn start() -> Self {
         let mut notice = Self {
             worker: None,
