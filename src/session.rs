@@ -31,7 +31,7 @@ pub struct SessionRecord {
     pub project_key: String,
     pub project_name: String,
     pub repo_root: String,
-    pub git_common_dir: Option<String>,
+    pub git_checkout: Option<crate::git::Checkout>,
     pub checkout_change: Option<crate::git::CheckoutChange>,
     pub repo_name: String,
     pub branch_name: String,
@@ -60,11 +60,37 @@ pub struct SessionRecord {
     pub turn_count: usize,
 }
 
+impl SessionRecord {
+    // Recheck only the selected workspace, never on every redraw.
+    pub fn checkout_changed_since_preview(&self) -> bool {
+        if !self.project_exists {
+            return Path::new(&self.project_path).is_dir();
+        }
+        crate::git::Checkout::at(&self.project_path) != self.git_checkout
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct DisplaySession {
     pub session: SessionRecord,
     pub display_number: usize,
     pub group_key: String,
+}
+
+impl DisplaySession {
+    pub fn connected_root<'a>(
+        &self,
+        mut candidates: impl Iterator<Item = &'a Self>,
+    ) -> Option<&'a Self> {
+        if !self.session.is_agent {
+            return None;
+        }
+        candidates.find(|entry| {
+            entry.session.provider == self.session.provider
+                && !entry.session.is_agent
+                && entry.session.session_id == self.session.root_session_id
+        })
+    }
 }
 
 // Only parser results are cached. Aliases, ages, project existence and Git state
@@ -341,7 +367,7 @@ fn new_session_record(
         project_key: normalized_project_path.to_ascii_lowercase(),
         project_name: project_name_value.clone(),
         repo_root: git_context.repo_root.clone(),
-        git_common_dir: git_context.common_dir,
+        git_checkout: git_context.checkout,
         checkout_change: None,
         repo_name: git_context.repo_name.clone(),
         branch_name: git_context.branch_name.clone(),
@@ -1845,7 +1871,7 @@ mod tests {
             project_key: format!("/tmp/{name}"),
             project_name: name.to_string(),
             repo_root: format!("/tmp/{name}"),
-            git_common_dir: None,
+            git_checkout: None,
             checkout_change: None,
             repo_name: name.to_string(),
             branch_name: "main".to_string(),

@@ -157,22 +157,26 @@ def main():
         finally:
             proc.close(force=True)
 
-        # 3) Reuse a working directory with a different Git directory. Both
-        # labels must fit even when the preview pane is hidden.
-        for repo in ("billing-service", "inventory-service"):
+        # 3) Swap repositories during selection. The first Enter should refresh
+        # the narrow picker and keep both distinguishing suffixes visible.
+        def attach_repo(name):
+            git_dir = root / ("customer-portal-staging-services-" + name)
             subprocess.run(
-                ["git", "init", "-q", "--separate-git-dir", str(root / repo), str(alpha)],
+                ["git", "init", "-q", "--separate-git-dir", str(git_dir), str(alpha)],
                 check=True,
             )
-            if repo == "billing-service":
-                subprocess.run([str(binary), "codex", "__query"], env=env,
-                               stdout=subprocess.DEVNULL, check=True)
-                (alpha / ".git").unlink()  # only the pointer in the temporary fixture
+
+        attach_repo("billing-service")
         screen = pyte.Screen(39, 18)
         stream = pyte.Stream(screen)
         child = pexpect.spawn(str(binary), ["__select", "webhook"], env=env,
                               encoding="utf-8", dimensions=(18, 39))
         try:
+            initial = wait_for(child, stream, screen, lambda t: "webhook" in t, "Missing query")
+            assert "Repository changed" not in initial
+            (alpha / ".git").unlink()  # only the pointer in the temporary fixture
+            attach_repo("inventory-service")
+            child.send("\r")
             wait_for(child, stream, screen,
                      lambda t: all(s in t for s in ("Repository changed", "billing-service", "inventory-service")),
                      "Missing repository comparison in the narrow picker")

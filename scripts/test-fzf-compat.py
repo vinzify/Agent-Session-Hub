@@ -267,6 +267,20 @@ def main():
             picker.close()
         print("PASS: collapsed security-scan expansion and cancellation")
 
+        # A preview can become stale while fzf owns the terminal.
+        subprocess.run(["git", "init", "-q", str(beta)], check=True)
+        picker = Picker(binary, env, ["__select", "title:SECOND_PROJECT_CANARY"])
+        try:
+            picker.wait_for(lambda text: "SECOND_PROJECT_CANARY" in text, "Missing Git workspace")
+            (beta / ".git").rename(root / "old-git")
+            subprocess.run(["git", "init", "-q", str(beta)], check=True)
+            picker.finish("\r", expected_status=1)
+            assert "Workspace changed" in picker.transcript
+            assert str(beta) + "\tsecond-session" not in picker.transcript
+        finally:
+            picker.close()
+        print("PASS: stale fzf selection returns no resume token")
+
         # A fourth provider must use its own index in reload/preview helpers,
         # without invoking agy or opening a real conversation during QA.
         antigravity = root / "antigravity"

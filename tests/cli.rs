@@ -1934,6 +1934,46 @@ fn cached_queries_follow_file_changes_aliases_new_sessions_and_deletions() {
 }
 
 #[test]
+fn preview_detects_replacement_at_the_same_git_path_and_recovers() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let project = root.join("review");
+    let init = || {
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .arg(&project)
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    let preview = || {
+        let out = cli(root, &["codex", "__preview", "S:codex:old"]);
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    init();
+    fs::create_dir(root.join("sessions")).unwrap();
+    write_session(&root.join("sessions/old.jsonl"), "old", &project, "Review");
+    assert!(!preview().contains("Repository changed"));
+    fs::rename(project.join(".git"), root.join("saved")).unwrap();
+    init();
+    // Some filesystems lack creation times. On Unix we also have the inode.
+    if cfg!(unix)
+        || fs::metadata(root.join("saved")).unwrap().created().ok()
+            != fs::metadata(project.join(".git")).unwrap().created().ok()
+    {
+        let message = preview();
+        assert!(message.contains("Git directory replaced"), "{message}");
+    }
+    fs::rename(project.join(".git"), root.join("replacement")).unwrap();
+    assert!(preview().contains("Git unavailable"));
+    fs::rename(root.join("saved"), project.join(".git")).unwrap();
+    assert!(!preview().contains("Git directory replaced"));
+}
+
+#[test]
 fn preview_remembers_each_sessions_first_repository_across_worktree_reuse() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
@@ -1978,6 +2018,8 @@ fn preview_remembers_each_sessions_first_repository_across_worktree_reuse() {
     assert!(!preview("old").contains("Repository changed"));
     git("review", &["checkout", "-b", "other"]);
     assert!(!preview("old").contains("Repository changed"));
+    git("review", &["checkout", "--detach"]);
+    assert!(!preview("old").contains("Repository changed"));
     git("alpha", &["worktree", "remove", "../review"]);
     assert!(preview("old").contains("Exists:   false"));
     git("beta", &["worktree", "add", "-b", "review", "../review"]);
@@ -1993,6 +2035,30 @@ fn preview_remembers_each_sessions_first_repository_across_worktree_reuse() {
     assert!(warning.contains("Repository changed"), "{warning}");
     assert!(warning.contains("Saved:    alpha"), "{warning}");
     assert!(warning.contains("Current:  beta"), "{warning}");
+    // A caller's Git environment must not redirect the workspace probe.
+    let redirected = cli_command(root, &["codex", "__preview", "S:codex:old"])
+        .env("GIT_DIR", root.join("alpha/.git"))
+        .env("GIT_WORK_TREE", root.join("alpha"))
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&redirected.stdout).contains("Current:  beta"));
+
+    // Browsing another transcript store with the same IDs must not erase the first.
+    let other = root.join("other-sessions");
+    fs::create_dir(&other).unwrap();
+    write_session(
+        &other.join("other.jsonl"),
+        "old",
+        &project,
+        "Different store",
+    );
+    let separate = cli_command(root, &["codex", "__preview", "S:codex:old"])
+        .env("CODEX_SESSION_HUB_SESSION_ROOT", other)
+        .output()
+        .unwrap();
+    assert!(separate.status.success());
+    assert!(!String::from_utf8_lossy(&separate.stdout).contains("Repository changed"));
+    assert!(preview("old").contains("Saved:    alpha"));
     let uncached = cli_command(root, &["codex", "__preview", "S:codex:old"])
         .env("CODEX_SESSION_HUB_DISABLE_CACHE", "1")
         .output()

@@ -1,5 +1,6 @@
 use crate::paths::normalize_path;
 use anyhow::Result;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command;
@@ -7,7 +8,7 @@ use std::process::Command;
 #[derive(Clone, Debug, Default)]
 pub struct GitContext {
     pub repo_root: String,
-    pub common_dir: Option<String>,
+    pub checkout: Option<Checkout>,
     pub repo_name: String,
     pub branch_name: String,
     pub branch_display: String,
@@ -74,6 +75,74 @@ pub fn workspace_label(
     label
 }
 
+// A linked worktree's own .git file is temporary. Its common directory is
+// shared across branches and worktrees. Never inspect or store remote URLs.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Checkout {
+    dir: String,
+    created: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    inode: u64,
+}
+
+fn workspace_git(path: &Path) -> Command {
+    let mut git = Command::new("git");
+    git.arg("-C")
+        .arg(path)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR");
+    git
+}
+
+fn repository(path: &Path) -> Option<(String, Checkout)> {
+    let output = workspace_git(path)
+        .args(["rev-parse", "--show-toplevel", "--git-common-dir"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let mut paths = std::str::from_utf8(&output.stdout).ok()?.lines();
+    let root = paths.next()?;
+    let dir = paths.next()?;
+    if dir.is_empty() || paths.next().is_some() {
+        return None; // Ambiguous paths containing newlines.
+    }
+    let dir = path.join(dir).canonicalize().ok()?;
+    let metadata = dir.metadata().ok()?;
+    let checkout = Checkout {
+        dir: dir.to_str()?.to_owned(),
+        created: metadata.created().ok(),
+        #[cfg(unix)]
+        inode: std::os::unix::fs::MetadataExt::ino(&metadata),
+    };
+    Some((normalize_path(root), checkout))
+}
+
+impl Checkout {
+    pub fn at(path: &str) -> Option<Self> {
+        repository(Path::new(path)).map(|(_, checkout)| checkout)
+    }
+
+    pub fn change(&self, current: Option<&Self>) -> Option<CheckoutChange> {
+        match current {
+            Some(new) if self.dir != new.dir => Some(CheckoutChange::new(&self.dir, &new.dir)),
+            Some(new) if self == new => None,
+            _ => Some(CheckoutChange {
+                title: if current.is_some() {
+                    "Git directory replaced"
+                } else {
+                    "Git unavailable"
+                },
+                saved: project_name(CheckoutChange::label(&self.dir).to_str()?)
+                    .replace(char::is_control, "�"),
+                current: None,
+            }),
+        }
+    }
+}
+
 pub fn get_git_context(path: &str, cache: &mut HashMap<String, GitContext>) -> GitContext {
     let normalized = normalize_path(path);
     let default_workspace_key = normalized.to_ascii_lowercase();
@@ -99,29 +168,10 @@ pub fn get_git_context(path: &str, cache: &mut HashMap<String, GitContext>) -> G
         return default;
     }
 
-    let repo_root_output = Command::new("git")
-        .args([
-            "-C",
-            &normalized,
-            "rev-parse",
-            "--show-toplevel",
-            "--git-common-dir",
-        ])
-        .output();
-    let context = match repo_root_output {
-        Ok(output) if output.status.success() => {
-            let output = String::from_utf8_lossy(&output.stdout);
-            let mut paths = output.lines();
-            let repo_root = normalize_path(paths.next().unwrap_or_default());
-            // Linked worktrees share this directory even when their branches differ.
-            // Ignore ambiguous output (e.g. a path containing a newline).
-            let common_dir = paths
-                .next()
-                .filter(|dir| !dir.is_empty() && paths.next().is_none())
-                .and_then(|dir| path_obj.join(dir).canonicalize().ok())
-                .and_then(|dir| dir.to_str().map(str::to_owned));
-            let branch_output = Command::new("git")
-                .args(["-C", &normalized, "branch", "--show-current"])
+    let context = match repository(path_obj) {
+        Some((repo_root, checkout)) => {
+            let branch_output = workspace_git(path_obj)
+                .args(["branch", "--show-current"])
                 .output();
             let branch_name = match branch_output {
                 Ok(branch) if branch.status.success() => {
@@ -135,13 +185,13 @@ pub fn get_git_context(path: &str, cache: &mut HashMap<String, GitContext>) -> G
                 repo_name: project_name(&repo_root),
                 workspace_key: workspace_key(&repo_root, &branch_display, &normalized),
                 repo_root,
-                common_dir,
+                checkout: Some(checkout),
                 branch_name,
                 branch_display,
                 is_detached_head,
             }
         }
-        _ => default.clone(),
+        None => default,
     };
 
     cache.insert(normalized, context.clone());
@@ -165,7 +215,7 @@ pub fn apply_recorded_branch(
     };
     let branch_display = branch_display(&branch_name, recorded_detached_head);
     GitContext {
-        common_dir: git_context.common_dir.clone(),
+        checkout: git_context.checkout.clone(),
         repo_root: git_context.repo_root.clone(),
         repo_name: git_context.repo_name.clone(),
         branch_name,
@@ -180,20 +230,21 @@ pub fn _assert_result(_: Result<()>) {}
 #[derive(Clone, Debug)]
 pub struct CheckoutChange {
     pub saved: String,
-    pub current: String,
+    pub current: Option<String>,
+    pub title: &'static str,
 }
 
 impl CheckoutChange {
-    pub fn new(saved: &str, current: &str) -> Self {
-        fn label(path: &str) -> &Path {
-            let path = Path::new(path);
-            if path.ends_with(".git") {
-                path.parent().unwrap_or(path)
-            } else {
-                path
-            }
+    fn label(path: &str) -> &Path {
+        let path = Path::new(path);
+        if path.ends_with(".git") {
+            path.parent().unwrap_or(path)
+        } else {
+            path
         }
-        let (old, new) = (label(saved), label(current));
+    }
+    fn new(saved: &str, current: &str) -> Self {
+        let (old, new) = (Self::label(saved), Self::label(current));
         // Include enough of the parent path to distinguish two clones named alike.
         let count = 1 + old
             .components()
@@ -211,7 +262,8 @@ impl CheckoutChange {
         };
         Self {
             saved: display(old),
-            current: display(new),
+            current: Some(display(new)),
+            title: "Repository changed",
         }
     }
 }
@@ -224,6 +276,9 @@ mod tests {
     fn checkout_labels_distinguish_same_named_repos_without_exposing_the_full_path() {
         let change = CheckoutChange::new("work/client/app/.git", "work/server/app/.git");
         assert_eq!(Path::new(&change.saved), Path::new("client/app"));
-        assert_eq!(Path::new(&change.current), Path::new("server/app"));
+        assert_eq!(
+            Path::new(change.current.as_ref().unwrap()),
+            Path::new("server/app")
+        );
     }
 }

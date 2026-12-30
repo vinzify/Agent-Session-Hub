@@ -1,6 +1,7 @@
 use crate::provider::ProviderKind;
 use crate::session::{SessionMetadata, SessionRecord};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs::{self, Metadata};
 use std::io::BufWriter;
@@ -77,37 +78,32 @@ pub fn compare_checkouts(provider: ProviderKind, sessions: &mut [SessionRecord])
     if cache_disabled() {
         return;
     }
-    let path = cache_root().join(format!("{}-checkouts.json", provider.name()));
     let Ok(root) = crate::paths::provider_session_root(provider).canonicalize() else {
         return;
     };
-    #[derive(Serialize, Deserialize)]
-    struct Checkouts {
-        root: PathBuf,
-        dirs: HashMap<String, String>,
-    }
-
-    let previous = fs::read(&path)
+    // Different stores can reuse session IDs. Switching stores must not evict
+    // the original store's first observations.
+    let key = Sha256::digest(root.as_os_str().as_encoded_bytes());
+    let path = cache_root().join(format!("{}-checkouts-{key:x}.json", provider.name()));
+    let previous: HashMap<String, crate::git::Checkout> = fs::read(&path)
         .ok()
-        .and_then(|bytes| serde_json::from_slice::<Checkouts>(&bytes).ok())
-        .filter(|saved| saved.root == root)
-        .map(|saved| saved.dirs)
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default();
     let mut dirs = HashMap::new();
     for session in sessions {
         let saved = previous.get(&session.session_id);
-        let current = session.git_common_dir.as_ref();
-        if let (Some(old), Some(new)) = (saved, current)
-            && old != new
+        let current = session.git_checkout.as_ref();
+        if session.project_exists
+            && let Some(old) = saved
         {
-            session.checkout_change = Some(crate::git::CheckoutChange::new(old, new));
+            session.checkout_change = old.change(current);
         }
         if let Some(dir) = saved.or(current) {
             dirs.insert(session.session_id.clone(), dir.clone());
         }
     }
     if dirs != previous {
-        save_cache(&path, &Checkouts { root, dirs });
+        save_cache(&path, &dirs);
     }
 }
 

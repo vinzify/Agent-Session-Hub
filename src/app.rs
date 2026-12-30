@@ -707,21 +707,19 @@ fn with_connected_agents<'a>(
         .collect()
 }
 
-fn connected_chat<'a>(
+fn fzf_resume_target<'a>(
     display: &'a [crate::session::DisplaySession],
     selected: &'a crate::session::DisplaySession,
-) -> &'a crate::session::DisplaySession {
-    if selected.session.is_agent {
-        display
-            .iter()
-            .find(|entry| {
-                !entry.session.is_agent
-                    && entry.session.session_id == selected.session.root_session_id
-            })
-            .unwrap_or(selected)
-    } else {
-        selected
-    }
+) -> Result<&'a crate::session::SessionRecord> {
+    let session = &selected
+        .connected_root(display.iter())
+        .unwrap_or(selected)
+        .session;
+    anyhow::ensure!(
+        !session.checkout_changed_since_preview(),
+        "Workspace changed while the picker was open. Reopen it to review the repository."
+    );
+    Ok(session)
 }
 
 fn toggle_agents(
@@ -881,8 +879,9 @@ fn browse_command(provider: ProviderKind, query: &str, force_fzf: bool) -> Resul
                         "Resume only supports one session at a time. Clear multi-select or choose a single row."
                     ));
                 }
+                let session = fzf_resume_target(&display, selected[0])?;
                 drop(notice);
-                return resume_session(&connected_chat(&display, selected[0]).session);
+                return resume_session(session);
             }
             "ctrl-a" => toggle_agents(&selected, &result.session_ids, &mut expanded_roots),
             "ctrl-d" => {
@@ -1500,16 +1499,12 @@ fn hidden_select(provider: ProviderKind, args: &[String], force_fzf: bool) -> Re
                         "Resume only supports one session at a time. Clear multi-select or choose a single row."
                     ));
                 }
-                let selected = connected_chat(&display, selected[0]);
+                let session = fzf_resume_target(&display, selected[0])?;
                 anyhow::ensure!(
-                    !(selected.session.provider == ProviderKind::Claude
-                        && selected.session.is_agent),
+                    !(session.provider == ProviderKind::Claude && session.is_agent),
                     "the parent Claude chat is missing; agent logs can be previewed or cleaned but not resumed alone"
                 );
-                println!(
-                    "{}	{}",
-                    selected.session.project_path, selected.session.session_id
-                );
+                println!("{}	{}", session.project_path, session.session_id);
                 return Ok(());
             }
             "ctrl-a" => toggle_agents(&selected, &result.session_ids, &mut expanded_roots),
