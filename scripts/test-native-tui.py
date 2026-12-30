@@ -157,6 +157,34 @@ def main():
         finally:
             proc.close(force=True)
 
+        # 3) Reuse a working directory with a different Git directory. Both
+        # labels must fit even when the preview pane is hidden.
+        for repo in ("billing-service", "inventory-service"):
+            subprocess.run(
+                ["git", "init", "-q", "--separate-git-dir", str(root / repo), str(alpha)],
+                check=True,
+            )
+            if repo == "billing-service":
+                subprocess.run([str(binary), "codex", "__query"], env=env,
+                               stdout=subprocess.DEVNULL, check=True)
+                (alpha / ".git").unlink()  # only the pointer in the temporary fixture
+        screen = pyte.Screen(39, 18)
+        stream = pyte.Stream(screen)
+        child = pexpect.spawn(str(binary), ["__select", "webhook"], env=env,
+                              encoding="utf-8", dimensions=(18, 39))
+        try:
+            wait_for(child, stream, screen,
+                     lambda t: all(s in t for s in ("Repository changed", "billing-service", "inventory-service")),
+                     "Missing repository comparison in the narrow picker")
+            child.send("\r")
+            output = child.read()
+            child.close()
+            assert child.exitstatus == 0
+            assert f"{alpha}\t__ash_resume__:codex:cdx-1" in output, repr(output)
+            print("PASS: Changed repository stays visible without blocking resume")
+        finally:
+            child.close(force=True)
+
 
 if __name__ == "__main__":
     main()

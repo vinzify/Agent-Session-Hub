@@ -1934,6 +1934,78 @@ fn cached_queries_follow_file_changes_aliases_new_sessions_and_deletions() {
 }
 
 #[test]
+fn preview_remembers_each_sessions_first_repository_across_worktree_reuse() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let project = root.join("review");
+    fs::create_dir(root.join("sessions")).unwrap();
+    let git = |repo: &str, args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(root.join(repo))
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    let preview = |id: &str| {
+        let out = cli(root, &["codex", "__preview", &format!("S:codex:{id}")]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    for repo in ["alpha", "beta"] {
+        git("", &["init", "-b", "main", repo]);
+        git(repo, &["commit", "--allow-empty", "-m", repo]);
+    }
+    git("alpha", &["worktree", "add", "-b", "review", "../review"]);
+    let transcript = root.join("sessions/old.jsonl");
+    write_session(&transcript, "old", &project, "Original chat");
+    assert!(!preview("old").contains("Repository changed"));
+    git("review", &["checkout", "-b", "other"]);
+    assert!(!preview("old").contains("Repository changed"));
+    git("alpha", &["worktree", "remove", "../review"]);
+    assert!(preview("old").contains("Exists:   false"));
+    git("beta", &["worktree", "add", "-b", "review", "../review"]);
+    write_session(&transcript, "old", &project, "Updated transcript");
+    write_session(
+        &root.join("sessions/new.jsonl"),
+        "new",
+        &project,
+        "New chat",
+    );
+    assert!(!preview("new").contains("Repository changed"));
+    let warning = preview("old");
+    assert!(warning.contains("Repository changed"), "{warning}");
+    assert!(warning.contains("Saved:    alpha"), "{warning}");
+    assert!(warning.contains("Current:  beta"), "{warning}");
+    let uncached = cli_command(root, &["codex", "__preview", "S:codex:old"])
+        .env("CODEX_SESSION_HUB_DISABLE_CACHE", "1")
+        .output()
+        .unwrap();
+    assert!(uncached.status.success());
+    assert!(!String::from_utf8_lossy(&uncached.stdout).contains("Repository changed"));
+    git("beta", &["worktree", "remove", "../review"]);
+    git("alpha", &["worktree", "add", "../review", "review"]);
+    assert!(!preview("old").contains("Repository changed"));
+    assert!(preview("new").contains("Repository changed"));
+}
+
+#[test]
 fn cached_queries_refresh_live_git_branch() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

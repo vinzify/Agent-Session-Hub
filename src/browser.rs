@@ -516,6 +516,14 @@ fn run_fzf_with_program(
     Ok(parse_fzf_output(&stdout))
 }
 
+fn checkout_warning(session: &SessionRecord) -> Option<String> {
+    let change = session.checkout_change.as_ref()?;
+    Some(format!(
+        "! Repository changed\nSaved:    {}\nCurrent:  {}",
+        change.saved, change.current
+    ))
+}
+
 pub fn session_preview(session: &DisplaySession, project_sessions: &[&DisplaySession]) -> String {
     let conversation_count = project_sessions
         .iter()
@@ -565,6 +573,7 @@ pub fn session_preview(session: &DisplaySession, project_sessions: &[&DisplaySes
         ascii_banner("session", &heading, &session.session.last_updated_age),
         format!("Provider: {}", session.session.provider_label),
     ];
+    lines.extend(checkout_warning(&connected_root.unwrap_or(session).session));
     if session.session.is_agent {
         lines.extend([
             format!("Agent:    {}", session.session.agent_nickname),
@@ -754,6 +763,7 @@ pub fn workspace_preview(project_sessions: &[&DisplaySession]) -> String {
                 .unwrap_or(&representative.session.project_path)
         ),
     ];
+    lines.extend(checkout_warning(&representative.session));
     if !representative.session.repo_root.is_empty() {
         lines.push(format!("Repo:     {}", representative.session.repo_root));
     }

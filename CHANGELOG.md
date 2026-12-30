@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Show the saved and current repositories before resuming a session in a reused Git worktree path. Ordinary branch changes stay quiet. [#8](https://github.com/vinzify/Agent-Session-Hub/issues/8)
+
 ## 0.7.0
 
 - Replace the default interactive picker with a native truecolor Rust TUI (`ratatui` + `crossterm`), removing the required `fzf` runtime dependency while retaining `--fzf` / `AGENT_SESSION_HUB_UI=fzf` and `--menu` as optional fallbacks

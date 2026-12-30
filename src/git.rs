@@ -7,6 +7,7 @@ use std::process::Command;
 #[derive(Clone, Debug, Default)]
 pub struct GitContext {
     pub repo_root: String,
+    pub common_dir: Option<String>,
     pub repo_name: String,
     pub branch_name: String,
     pub branch_display: String,
@@ -99,12 +100,26 @@ pub fn get_git_context(path: &str, cache: &mut HashMap<String, GitContext>) -> G
     }
 
     let repo_root_output = Command::new("git")
-        .args(["-C", &normalized, "rev-parse", "--show-toplevel"])
+        .args([
+            "-C",
+            &normalized,
+            "rev-parse",
+            "--show-toplevel",
+            "--git-common-dir",
+        ])
         .output();
     let context = match repo_root_output {
         Ok(output) if output.status.success() => {
-            let repo_root = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            let repo_root = normalize_path(&repo_root);
+            let output = String::from_utf8_lossy(&output.stdout);
+            let mut paths = output.lines();
+            let repo_root = normalize_path(paths.next().unwrap_or_default());
+            // Linked worktrees share this directory even when their branches differ.
+            // Ignore ambiguous output (e.g. a path containing a newline).
+            let common_dir = paths
+                .next()
+                .filter(|dir| !dir.is_empty() && paths.next().is_none())
+                .and_then(|dir| path_obj.join(dir).canonicalize().ok())
+                .and_then(|dir| dir.to_str().map(str::to_owned));
             let branch_output = Command::new("git")
                 .args(["-C", &normalized, "branch", "--show-current"])
                 .output();
@@ -120,6 +135,7 @@ pub fn get_git_context(path: &str, cache: &mut HashMap<String, GitContext>) -> G
                 repo_name: project_name(&repo_root),
                 workspace_key: workspace_key(&repo_root, &branch_display, &normalized),
                 repo_root,
+                common_dir,
                 branch_name,
                 branch_display,
                 is_detached_head,
@@ -149,6 +165,7 @@ pub fn apply_recorded_branch(
     };
     let branch_display = branch_display(&branch_name, recorded_detached_head);
     GitContext {
+        common_dir: git_context.common_dir.clone(),
         repo_root: git_context.repo_root.clone(),
         repo_name: git_context.repo_name.clone(),
         branch_name,
@@ -159,3 +176,54 @@ pub fn apply_recorded_branch(
 }
 
 pub fn _assert_result(_: Result<()>) {}
+
+#[derive(Clone, Debug)]
+pub struct CheckoutChange {
+    pub saved: String,
+    pub current: String,
+}
+
+impl CheckoutChange {
+    pub fn new(saved: &str, current: &str) -> Self {
+        fn label(path: &str) -> &Path {
+            let path = Path::new(path);
+            if path.ends_with(".git") {
+                path.parent().unwrap_or(path)
+            } else {
+                path
+            }
+        }
+        let (old, new) = (label(saved), label(current));
+        // Include enough of the parent path to distinguish two clones named alike.
+        let count = 1 + old
+            .components()
+            .rev()
+            .zip(new.components().rev())
+            .take_while(|(left, right)| left == right)
+            .count();
+        let display = |path: &Path| {
+            let skipped = path.components().count().saturating_sub(count);
+            path.components()
+                .skip(skipped)
+                .collect::<std::path::PathBuf>()
+                .to_string_lossy()
+                .replace(char::is_control, "�")
+        };
+        Self {
+            saved: display(old),
+            current: display(new),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checkout_labels_distinguish_same_named_repos_without_exposing_the_full_path() {
+        let change = CheckoutChange::new("work/client/app/.git", "work/server/app/.git");
+        assert_eq!(Path::new(&change.saved), Path::new("client/app"));
+        assert_eq!(Path::new(&change.current), Path::new("server/app"));
+    }
+}

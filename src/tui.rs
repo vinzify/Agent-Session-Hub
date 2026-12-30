@@ -1268,25 +1268,20 @@ impl AppState {
             .or_insert_with(|| load_rich_transcript(session))
     }
 
-    fn resolve_resume_target(&self) -> Option<SessionRecord> {
-        let row = self.selected_row()?;
-        match row {
-            ListRow::PinnedHeader { .. } => None,
-            ListRow::WorkspaceHeader { latest_session, .. } => Some(latest_session.clone()),
-            ListRow::SessionRow { entry, .. } => Some(entry.session.clone()),
-            ListRow::AgentRow { entry, .. } => {
-                // Resume connected root chat when selecting an agent.
-                self.all_sessions
-                    .iter()
-                    .find(|s| {
-                        s.provider == entry.session.provider
-                            && !s.is_agent
-                            && s.session_id == entry.session.root_session_id
-                    })
-                    .cloned()
-                    .or_else(|| Some(entry.session.clone()))
-            }
+    fn resolve_resume_target(&self) -> Option<&SessionRecord> {
+        let selected = self.selected_session_record()?;
+        if !matches!(self.selected_row(), Some(ListRow::AgentRow { .. })) {
+            return Some(selected);
         }
+        // Resume connected root chat when selecting an agent.
+        self.all_sessions
+            .iter()
+            .find(|s| {
+                s.provider == selected.provider
+                    && !s.is_agent
+                    && s.session_id == selected.root_session_id
+            })
+            .or(Some(selected))
     }
 
     fn provider_counts(&self) -> (usize, HashMap<ProviderKind, usize>, u64, usize) {
@@ -1493,7 +1488,7 @@ fn handle_mouse(state: &mut AppState, mouse: MouseEvent) -> Result<Option<TuiOut
                     state.preview_scroll = 0;
                     state.last_click = Some((now, clicked_idx));
                     if is_double {
-                        if let Some(session) = state.resolve_resume_target() {
+                        if let Some(session) = state.resolve_resume_target().cloned() {
                             return Ok(Some(TuiOutcome::Resume {
                                 provider: session.provider,
                                 session,
@@ -1547,7 +1542,7 @@ fn handle_key(
                 );
                 return Ok(None);
             }
-            if let Some(session) = state.resolve_resume_target() {
+            if let Some(session) = state.resolve_resume_target().cloned() {
                 if session.provider == ProviderKind::Claude && session.is_agent {
                     state.set_toast(
                         "Parent Claude chat is missing; orphan agent cannot be resumed alone",
@@ -2404,6 +2399,54 @@ fn render_search_bar(frame: &mut ratatui::Frame<'_>, area: Rect, state: &AppStat
 }
 
 fn render_main_split(frame: &mut ratatui::Frame<'_>, area: Rect, state: &mut AppState) {
+    // Keep the warning visible even without the preview pane or while scrolling it.
+    let mut area = area;
+    if let Some(change) = state
+        .resolve_resume_target()
+        .and_then(|s| s.checkout_change.as_ref())
+    {
+        let title = Span::styled(
+            " ⚠ Repository changed ",
+            Style::default().fg(HEAT_AMBER).add_modifier(Modifier::BOLD),
+        );
+        let details = Line::from(vec![
+            Span::styled(" Saved ", Style::default().fg(TEXT_SECONDARY)),
+            Span::styled(change.saved.clone(), Style::default().fg(TEXT_PRIMARY)),
+            Span::styled("  →  Current ", Style::default().fg(TEXT_SECONDARY)),
+            Span::styled(change.current.clone(), Style::default().fg(TEXT_PRIMARY)),
+        ]);
+        let lines = if title.width() + details.width() <= area.width as usize {
+            let mut line = Line::from(title);
+            line.spans.extend(details.spans);
+            vec![line]
+        } else if details.width() <= area.width as usize {
+            vec![Line::from(title), details]
+        } else {
+            let row = |label: &'static str, name: &str| {
+                Line::from(vec![
+                    Span::styled(label, Style::default().fg(TEXT_SECONDARY)),
+                    Span::styled(
+                        truncate_display_width(
+                            name,
+                            (area.width as usize).saturating_sub(label.len()),
+                        ),
+                        Style::default().fg(TEXT_PRIMARY),
+                    ),
+                ])
+            };
+            vec![
+                Line::from(title),
+                row(" Saved   ", &change.saved),
+                row(" Current ", &change.current),
+            ]
+        };
+        let height = (lines.len() as u16).min(area.height.saturating_sub(3));
+        area.height -= height;
+        frame.render_widget(
+            Paragraph::new(lines).style(Style::default().bg(BG_PIN_GROUP)),
+            Rect::new(area.x, area.bottom(), area.width, height),
+        );
+    }
     let show_preview = area.width >= 90;
     if show_preview {
         let panes = Layout::default()

@@ -31,6 +31,8 @@ pub struct SessionRecord {
     pub project_key: String,
     pub project_name: String,
     pub repo_root: String,
+    pub git_common_dir: Option<String>,
+    pub checkout_change: Option<crate::git::CheckoutChange>,
     pub repo_name: String,
     pub branch_name: String,
     pub branch_display: String,
@@ -339,6 +341,8 @@ fn new_session_record(
         project_key: normalized_project_path.to_ascii_lowercase(),
         project_name: project_name_value.clone(),
         repo_root: git_context.repo_root.clone(),
+        git_common_dir: git_context.common_dir,
+        checkout_change: None,
         repo_name: git_context.repo_name.clone(),
         branch_name: git_context.branch_name.clone(),
         branch_display: git_context.branch_display.clone(),
@@ -1113,6 +1117,15 @@ fn load_opencode_sessions(index: &AliasIndex) -> Result<Vec<SessionRecord>> {
 }
 
 pub fn load_sessions(provider: ProviderKind, index: &AliasIndex) -> Result<Vec<SessionRecord>> {
+    let mut sessions = load_provider_sessions(provider, index)?;
+    crate::cache::compare_checkouts(provider, &mut sessions);
+    Ok(sessions)
+}
+
+fn load_provider_sessions(
+    provider: ProviderKind,
+    index: &AliasIndex,
+) -> Result<Vec<SessionRecord>> {
     if provider == ProviderKind::Antigravity {
         let mut git_cache = HashMap::new();
         return crate::antigravity::load(&provider_session_root(provider)).map(|conversations| {
@@ -1832,6 +1845,8 @@ mod tests {
             project_key: format!("/tmp/{name}"),
             project_name: name.to_string(),
             repo_root: format!("/tmp/{name}"),
+            git_common_dir: None,
+            checkout_change: None,
             repo_name: name.to_string(),
             branch_name: "main".to_string(),
             branch_display: "main".to_string(),
