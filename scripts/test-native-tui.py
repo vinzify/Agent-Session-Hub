@@ -157,6 +157,38 @@ def main():
         finally:
             proc.close(force=True)
 
+        # 3) Swap repositories during selection. The first Enter should refresh
+        # the narrow picker and keep both distinguishing suffixes visible.
+        def attach_repo(name):
+            git_dir = root / ("customer-portal-staging-services-" + name)
+            subprocess.run(
+                ["git", "init", "-q", "--separate-git-dir", str(git_dir), str(alpha)],
+                check=True,
+            )
+
+        attach_repo("billing-service")
+        screen = pyte.Screen(39, 18)
+        stream = pyte.Stream(screen)
+        child = pexpect.spawn(str(binary), ["__select", "webhook"], env=env,
+                              encoding="utf-8", dimensions=(18, 39))
+        try:
+            initial = wait_for(child, stream, screen, lambda t: "webhook" in t, "Missing query")
+            assert "Repository changed" not in initial
+            (alpha / ".git").unlink()  # only the pointer in the temporary fixture
+            attach_repo("inventory-service")
+            child.send("\r")
+            wait_for(child, stream, screen,
+                     lambda t: all(s in t for s in ("Repository changed", "billing-service", "inventory-service")),
+                     "Missing repository comparison in the narrow picker")
+            child.send("\r")
+            output = child.read()
+            child.close()
+            assert child.exitstatus == 0
+            assert f"{alpha}\t__ash_resume__:codex:cdx-1" in output, repr(output)
+            print("PASS: Changed repository stays visible without blocking resume")
+        finally:
+            child.close(force=True)
+
 
 if __name__ == "__main__":
     main()

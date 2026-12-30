@@ -516,6 +516,15 @@ fn run_fzf_with_program(
     Ok(parse_fzf_output(&stdout))
 }
 
+fn checkout_warning(session: &SessionRecord) -> Option<String> {
+    let change = session.checkout_change.as_ref()?;
+    let mut message = format!("! {}\nSaved:    {}", change.title, change.saved);
+    if let Some(current) = &change.current {
+        message.push_str(&format!("\nCurrent:  {current}"));
+    }
+    Some(message)
+}
+
 pub fn session_preview(session: &DisplaySession, project_sessions: &[&DisplaySession]) -> String {
     let conversation_count = project_sessions
         .iter()
@@ -538,13 +547,7 @@ pub fn session_preview(session: &DisplaySession, project_sessions: &[&DisplaySes
         .iter()
         .map(|entry| entry.session.storage_bytes)
         .sum::<u64>();
-    let connected_root = if session.session.is_agent {
-        project_sessions.iter().copied().find(|entry| {
-            !entry.session.is_agent && entry.session.session_id == session.session.root_session_id
-        })
-    } else {
-        None
-    };
+    let connected_root = session.connected_root(project_sessions.iter().copied());
     let heading = if session.session.is_agent {
         format!(
             "Agent {}",
@@ -565,6 +568,7 @@ pub fn session_preview(session: &DisplaySession, project_sessions: &[&DisplaySes
         ascii_banner("session", &heading, &session.session.last_updated_age),
         format!("Provider: {}", session.session.provider_label),
     ];
+    lines.extend(checkout_warning(&connected_root.unwrap_or(session).session));
     if session.session.is_agent {
         lines.extend([
             format!("Agent:    {}", session.session.agent_nickname),
@@ -754,6 +758,11 @@ pub fn workspace_preview(project_sessions: &[&DisplaySession]) -> String {
                 .unwrap_or(&representative.session.project_path)
         ),
     ];
+    // Enter resolves the first row, which can be a recent agent of an older chat.
+    let target = project_sessions[0]
+        .connected_root(project_sessions.iter().copied())
+        .unwrap_or(project_sessions[0]);
+    lines.extend(checkout_warning(&target.session));
     if !representative.session.repo_root.is_empty() {
         lines.push(format!("Repo:     {}", representative.session.repo_root));
     }

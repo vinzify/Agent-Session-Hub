@@ -1268,25 +1268,58 @@ impl AppState {
             .or_insert_with(|| load_rich_transcript(session))
     }
 
-    fn resolve_resume_target(&self) -> Option<SessionRecord> {
-        let row = self.selected_row()?;
-        match row {
-            ListRow::PinnedHeader { .. } => None,
-            ListRow::WorkspaceHeader { latest_session, .. } => Some(latest_session.clone()),
-            ListRow::SessionRow { entry, .. } => Some(entry.session.clone()),
-            ListRow::AgentRow { entry, .. } => {
-                // Resume connected root chat when selecting an agent.
-                self.all_sessions
-                    .iter()
-                    .find(|s| {
-                        s.provider == entry.session.provider
-                            && !s.is_agent
-                            && s.session_id == entry.session.root_session_id
-                    })
-                    .cloned()
-                    .or_else(|| Some(entry.session.clone()))
-            }
+    fn resolve_resume_target(&self) -> Option<&SessionRecord> {
+        let selected = self.selected_session_record()?;
+        if !matches!(self.selected_row(), Some(ListRow::AgentRow { .. })) {
+            return Some(selected);
         }
+        // Resume connected root chat when selecting an agent.
+        self.all_sessions
+            .iter()
+            .find(|s| {
+                s.provider == selected.provider
+                    && !s.is_agent
+                    && s.session_id == selected.root_session_id
+            })
+            .or(Some(selected))
+    }
+
+    fn resume_selected(&mut self) -> Option<TuiOutcome> {
+        if self.marked.len() > 1 {
+            self.set_toast(
+                "Resume supports 1 chat. Press Ctrl-D to delete marked or Esc/Tab to clear",
+                true,
+            );
+            return None;
+        }
+        let session = self.resolve_resume_target()?;
+        if session.provider == ProviderKind::Claude && session.is_agent {
+            self.set_toast(
+                "Parent Claude chat is missing; orphan agent cannot be resumed alone",
+                true,
+            );
+            return None;
+        }
+        if !session.project_path.is_empty() && !Path::new(&session.project_path).is_dir() {
+            self.set_toast(
+                format!(
+                    "Workspace directory missing: {}",
+                    shorten_home_path(&session.project_path)
+                ),
+                true,
+            );
+            return None;
+        }
+        if session.checkout_changed_since_preview() {
+            self.last_click = None;
+            self.reload_sessions();
+            self.set_toast("Workspace changed. Review before opening.", true);
+            return None;
+        }
+        Some(TuiOutcome::Resume {
+            provider: session.provider,
+            session: session.clone(),
+        })
     }
 
     fn provider_counts(&self) -> (usize, HashMap<ProviderKind, usize>, u64, usize) {
@@ -1493,12 +1526,7 @@ fn handle_mouse(state: &mut AppState, mouse: MouseEvent) -> Result<Option<TuiOut
                     state.preview_scroll = 0;
                     state.last_click = Some((now, clicked_idx));
                     if is_double {
-                        if let Some(session) = state.resolve_resume_target() {
-                            return Ok(Some(TuiOutcome::Resume {
-                                provider: session.provider,
-                                session,
-                            }));
-                        }
+                        return Ok(state.resume_selected());
                     }
                 }
             }
@@ -1539,38 +1567,7 @@ fn handle_key(
             }
             return Ok(Some(TuiOutcome::Cancelled));
         }
-        KeyCode::Enter => {
-            if state.marked.len() > 1 {
-                state.set_toast(
-                    "Resume supports 1 chat. Press Ctrl-D to delete marked or Esc/Tab to clear",
-                    true,
-                );
-                return Ok(None);
-            }
-            if let Some(session) = state.resolve_resume_target() {
-                if session.provider == ProviderKind::Claude && session.is_agent {
-                    state.set_toast(
-                        "Parent Claude chat is missing; orphan agent cannot be resumed alone",
-                        true,
-                    );
-                    return Ok(None);
-                }
-                if !session.project_exists && !session.project_path.is_empty() {
-                    state.set_toast(
-                        format!(
-                            "Workspace directory missing: {}",
-                            shorten_home_path(&session.project_path)
-                        ),
-                        true,
-                    );
-                    return Ok(None);
-                }
-                return Ok(Some(TuiOutcome::Resume {
-                    provider: session.provider,
-                    session,
-                }));
-            }
-        }
+        KeyCode::Enter => return Ok(state.resume_selected()),
         KeyCode::Down => {
             if shift {
                 state.preview_scroll = state.preview_scroll.saturating_add(3);
@@ -2151,18 +2148,27 @@ fn render(frame: &mut ratatui::Frame<'_>, state: &mut AppState) {
         return;
     }
 
+    // Keep at least one selectable row above the comparison in short terminals.
+    let compact = area.height < 11
+        && state
+            .resolve_resume_target()
+            .is_some_and(|s| s.checkout_change.is_some());
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(1), // Top provider tab strip
-            Constraint::Length(3), // Search input bar
+            Constraint::Length(if compact && area.height == 8 { 0 } else { 1 }),
+            Constraint::Length(if compact { 1 } else { 3 }),
             Constraint::Min(5),    // Main split workspace
             Constraint::Length(1), // Footer keybind / toast dock
         ])
         .split(area);
 
     render_top_bar(frame, chunks[0], state);
-    render_search_bar(frame, chunks[1], state);
+    if compact {
+        frame.render_widget(Paragraph::new(format!(" ❯ {}", state.query)), chunks[1]);
+    } else {
+        render_search_bar(frame, chunks[1], state);
+    }
     render_main_split(frame, chunks[2], state);
     render_footer(frame, chunks[3], state);
 
@@ -2403,7 +2409,84 @@ fn render_search_bar(frame: &mut ratatui::Frame<'_>, area: Rect, state: &AppStat
     );
 }
 
+fn checkout_lines(change: &crate::git::CheckoutChange, width: usize) -> Vec<Line<'_>> {
+    let heading = if width < change.title.len() + 3 {
+        "Git changed"
+    } else {
+        change.title
+    };
+    let title = Span::styled(
+        format!(" ⚠ {heading} "),
+        Style::default().fg(HEAT_AMBER).add_modifier(Modifier::BOLD),
+    );
+    let label = Style::default().fg(TEXT_SECONDARY);
+    let value = Style::default().fg(TEXT_PRIMARY);
+    let mut details = Line::from(vec![
+        Span::styled(" Saved ", label),
+        Span::styled(change.saved.as_str(), value),
+    ]);
+    if let Some(current) = &change.current {
+        details.spans.push(Span::styled("  →  Current ", label));
+        details.spans.push(Span::styled(current.as_str(), value));
+    }
+    if title.width() + details.width() <= width {
+        let mut line = Line::from(title);
+        line.spans.extend(details.spans);
+        return vec![line];
+    }
+    if details.width() <= width {
+        return vec![Line::from(title), details];
+    }
+
+    let budget = width.saturating_sub(9);
+    let mut saved = truncate_display_width(&change.saved, budget);
+    let mut current = change
+        .current
+        .as_deref()
+        .map(|name| truncate_display_width(name, budget));
+    // Keep the part that differs when both long names share the same prefix.
+    if current.as_ref() == Some(&saved)
+        && let Some(name) = &change.current
+    {
+        let common = change
+            .saved
+            .chars()
+            .zip(name.chars())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let suffix = |s: &str| {
+            truncate_display_width(
+                &format!("…{}", s.chars().skip(common).collect::<String>()),
+                budget,
+            )
+        };
+        saved = suffix(&change.saved);
+        current = Some(suffix(name));
+    }
+    let row =
+        |key, name: String| Line::from(vec![Span::styled(key, label), Span::styled(name, value)]);
+    let mut lines = vec![Line::from(title), row(" Saved   ", saved)];
+    if let Some(name) = current {
+        lines.push(row(" Current ", name));
+    }
+    lines
+}
+
 fn render_main_split(frame: &mut ratatui::Frame<'_>, area: Rect, state: &mut AppState) {
+    // Keep the warning visible even without the preview pane or while scrolling it.
+    let mut area = area;
+    if let Some(change) = state
+        .resolve_resume_target()
+        .and_then(|s| s.checkout_change.as_ref())
+    {
+        let lines = checkout_lines(change, area.width as usize);
+        let height = (lines.len() as u16).min(area.height.saturating_sub(3));
+        area.height -= height;
+        frame.render_widget(
+            Paragraph::new(lines).style(Style::default().bg(BG_PIN_GROUP)),
+            Rect::new(area.x, area.bottom(), area.width, height),
+        );
+    }
     let show_preview = area.width >= 90;
     if show_preview {
         let panes = Layout::default()

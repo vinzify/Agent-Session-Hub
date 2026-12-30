@@ -139,6 +139,15 @@ shows the last update, so a resumed conversation moves back toward the top.
 With shell integration, opening a session also changes your shell to its project
 directory; a missing directory prevents launch.
 
+If you reuse a worktree path for another repository, the native picker and
+`--fzf` preview show **Repository changed** with the saved and current project
+names. You can still press Enter to resume. Switching branches or creating
+another worktree of the same repository keeps the picker quiet.
+
+If the checkout changes **while the picker is open**, Enter refreshes the
+native picker so you can review the new selection before opening it. In
+`--fzf` mode, reopen the picker. A missing directory still prevents launch.
+
 From **v0.6.3**, the hub and native CLI use the selected workspace and report it
 to supported local terminals so directory-based headers (including Konsole) refresh
 before the chat opens. Spaces, Unicode, and URL-special characters are handled
@@ -474,6 +483,13 @@ Codex and Claude session metadata is cached in your operating system's cache
 directory under `agent-session-hub`. Only new or changed logs are reparsed;
 removed logs disappear on the next load. Aliases, relative ages, project
 existence, and Git information are refreshed each time.
+
+For all providers, the hub caches the first local Git common directory it sees
+for each session. It also checks the directory creation time when available
+and the inode on Unix, so it can flag a replacement at the same path.
+This is a hint, not proof of identity. Swaps before the first observation,
+cleared history, and reused filesystem identifiers can hide a change.
+The check never reads remote URLs or writes to the repository.
 
 The cache contains identifiers, paths, timestamps, and short previews. It can be
 removed and will rebuild automatically. Set `CODEX_SESSION_HUB_DISABLE_CACHE=1`

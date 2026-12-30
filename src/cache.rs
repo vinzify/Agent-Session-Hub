@@ -1,6 +1,7 @@
 use crate::provider::ProviderKind;
-use crate::session::SessionMetadata;
+use crate::session::{SessionMetadata, SessionRecord};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs::{self, Metadata};
 use std::io::BufWriter;
@@ -71,6 +72,41 @@ pub fn cache_root() -> PathBuf {
         .join("agent-session-hub")
 }
 
+// One first observation per session, independent of transcript edits. Keep the
+// baseline through a missing worktree, and drop it when the session disappears.
+pub fn compare_checkouts(provider: ProviderKind, sessions: &mut [SessionRecord]) {
+    if cache_disabled() {
+        return;
+    }
+    let Ok(root) = crate::paths::provider_session_root(provider).canonicalize() else {
+        return;
+    };
+    // Different stores can reuse session IDs. Switching stores must not evict
+    // the original store's first observations.
+    let key = Sha256::digest(root.as_os_str().as_encoded_bytes());
+    let path = cache_root().join(format!("{}-checkouts-{key:x}.json", provider.name()));
+    let previous: HashMap<String, crate::git::Checkout> = fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    let mut dirs = HashMap::new();
+    for session in sessions {
+        let saved = previous.get(&session.session_id);
+        let current = session.git_checkout.as_ref();
+        if session.project_exists
+            && let Some(old) = saved
+        {
+            session.checkout_change = old.change(current);
+        }
+        if let Some(dir) = saved.or(current) {
+            dirs.insert(session.session_id.clone(), dir.clone());
+        }
+    }
+    if dirs != previous {
+        save_cache(&path, &dirs);
+    }
+}
+
 pub struct SessionCache {
     path: Option<PathBuf>,
     data: CacheData,
@@ -80,9 +116,8 @@ pub struct SessionCache {
 
 impl SessionCache {
     pub fn load(provider: ProviderKind, source_root: &Path, history_path: Option<&Path>) -> Self {
-        let disabled =
-            std::env::var("CODEX_SESSION_HUB_DISABLE_CACHE").is_ok_and(|value| value == "1");
-        let path = (!disabled).then(|| cache_root().join(format!("{}.json", provider.name())));
+        let path =
+            (!cache_disabled()).then(|| cache_root().join(format!("{}.json", provider.name())));
         Self::load_from(path, source_root, history_path)
     }
 
@@ -154,31 +189,39 @@ impl SessionCache {
         let Some(path) = self.path else {
             return;
         };
-        let Some(parent) = path.parent() else {
-            return;
-        };
-        // A disposable cache must never prevent browsing. NamedTempFile keeps
-        // private permissions and atomically replaces the old complete index.
-        let save = || -> anyhow::Result<()> {
-            let mut builder = fs::DirBuilder::new();
-            builder.recursive(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o700);
-            }
-            builder.create(parent)?;
-            let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-            {
-                let mut writer = BufWriter::new(temporary.as_file_mut());
-                serde_json::to_writer(&mut writer, &self.data)?;
-                std::io::Write::flush(&mut writer)?;
-            }
-            temporary.persist(&path)?;
-            Ok(())
-        };
-        let _ = save();
+        save_cache(&path, &self.data);
     }
+}
+
+fn cache_disabled() -> bool {
+    std::env::var("CODEX_SESSION_HUB_DISABLE_CACHE").is_ok_and(|value| value == "1")
+}
+
+fn save_cache(path: &Path, data: &impl Serialize) {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    // A disposable cache must never prevent browsing. NamedTempFile keeps
+    // private permissions and atomically replaces the old complete index.
+    let save = || -> anyhow::Result<()> {
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(parent)?;
+        let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+        {
+            let mut writer = BufWriter::new(temporary.as_file_mut());
+            serde_json::to_writer(&mut writer, data)?;
+            std::io::Write::flush(&mut writer)?;
+        }
+        temporary.persist(path)?;
+        Ok(())
+    };
+    let _ = save();
 }
 
 #[cfg(test)]

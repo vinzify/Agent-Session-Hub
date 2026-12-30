@@ -373,6 +373,8 @@ mod tests {
             project_key: path.to_string(),
             project_name: "project".to_string(),
             repo_root: path.to_string(),
+            git_checkout: None,
+            checkout_change: None,
             repo_name: "project".to_string(),
             branch_name: "main".to_string(),
             branch_display: "main".to_string(),
